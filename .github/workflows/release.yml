@@ -197,6 +197,7 @@ jobs:
           - Reuse frame buffers across capture, IVE, inference and asynchronous USB preview.
           - Add YOLO11 pose and segmentation, touch controls, host media input and per-board NPU tests.
           - Keep UDP preview available for existing applications.
+          - Add [examples](https://github.com/${{ github.repository }}/blob/${{ steps.release-source.outputs.sha }}/docs/EXAMPLES.md) for offline blob detection, QR codes, AprilTag, NCC, tracking, text recognition and line detection.
 
           ## Migration
           - Rebuild C++ applications with the matching headers and libraries.

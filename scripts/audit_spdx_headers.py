@@ -29,7 +29,6 @@ DIRECTORIES = [
 EXTRA_FILES = [
     ROOT / "README.md",
     ROOT / "THIRD_PARTY_NOTICES.md",
-    ROOT / "CONTRIBUTING.md",
     ROOT / "CMakeLists.txt",
     ROOT / "build.sh",
 ]

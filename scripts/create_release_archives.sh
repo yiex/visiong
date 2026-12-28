@@ -40,9 +40,7 @@ copy_common_docs() {
         fi
     done
     mkdir -p "${dst}/docs" "${dst}/examples"
-    cp -f "${ROOT_DIR}/examples/usb_preview.py" "${dst}/examples/"
-    cp -f "${ROOT_DIR}/examples/isp_preview.py" "${dst}/examples/"
-    cp -f "${ROOT_DIR}"/docs/{CHANGES_1_3_1,HW_ACCEL_RV1106,GUI_TOUCH,YOLO11_RV1106,NPU_CLOCK,MEDIA_INPUT}.md "${dst}/docs/"
+    cp -f "${ROOT_DIR}"/docs/{EXAMPLES,CHANGES_1_3_1,HW_ACCEL_RV1106,GUI_TOUCH,YOLO11_RV1106,NPU_CLOCK,MEDIA_INPUT}.md "${dst}/docs/"
     mkdir -p "${dst}/docs/images"
     cp -f "${ROOT_DIR}"/docs/images/touch-*.png "${dst}/docs/images/"
     for item in "${ROOT_DIR}"/docs/IVE*.md "${ROOT_DIR}"/docs/USB.md; do
@@ -169,23 +167,8 @@ for item in audit_ive_coverage.py capture_ive_gradients.py capture_ive_hsv.py \
     check_rknn_repeat.py patch_ive_lk_runtime.py run_with_ive_runtime.py; do
     cp -f "${ROOT_DIR}/scripts/${item}" "${PY_STAGE}/scripts/"
 done
-if [[ "${VISIONG_ENABLE_GUI}" == "ON" ]]; then
-    cp -f "${ROOT_DIR}"/examples/{gui_simple,gui_input,gui_widgets,gui_vision}.py "${PY_STAGE}/examples/"
-    if [[ "${VISIONG_ENABLE_NPU}" == "ON" ]]; then
-        cp -f "${ROOT_DIR}"/examples/{gui_inference,gui_npu,media_touch}.py "${PY_STAGE}/examples/"
-    fi
-fi
-if [[ "${VISIONG_ENABLE_NPU}" == "ON" ]]; then
-    cp -f "${ROOT_DIR}"/examples/{yolo11_pose,yolo11_seg,npu_clock,media_pose}.py "${PY_STAGE}/examples/"
-fi
-cp -f "${ROOT_DIR}/examples/hdr_flip.py" "${PY_STAGE}/examples/"
-if [[ "${VISIONG_ENABLE_IVE}" == "ON" ]]; then
-    cp -f "${ROOT_DIR}/examples/ive_lk_tracker.py" "${PY_STAGE}/examples/"
-fi
-if [[ "${VISIONG_ENABLE_IVE}" == "ON" && "${VISIONG_ENABLE_NPU}" == "ON" ]]; then
-    cp -f "${ROOT_DIR}/examples/usb_inference_pipeline.py" "${PY_STAGE}/examples/"
-    cp -f "${ROOT_DIR}/examples/isp_ive_npu.cpp" "${CPP_STAGE}/examples/"
-fi
+python3 -B "${ROOT_DIR}/scripts/source_inputs.py" --examples "${PY_STAGE}" "${CPP_STAGE}" \
+    "${VISIONG_ENABLE_IVE}" "${VISIONG_ENABLE_NPU}" "${VISIONG_ENABLE_GUI}"
 cp -f "${VISIONG_HW_KO}" "${PY_STAGE}/visiong_hw.ko"
 cp -f "${VISIONG_HW_KO}" "${CPP_STAGE}/drivers/visiong_hw/visiong_hw.ko"
 write_component_manifest "${PY_STAGE}" "${VISIONG_ENABLE_IVE}" "${VISIONG_ENABLE_NPU}" "${VISIONG_ENABLE_GUI}"

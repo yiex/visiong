@@ -11,7 +11,6 @@ PUBLIC_TOP_LEVEL=(
     .gitignore
     3rdparty
     CMakeLists.txt
-    CONTRIBUTING.md
     LICENSE
     README.md
     THIRD_PARTY_NOTICES.md

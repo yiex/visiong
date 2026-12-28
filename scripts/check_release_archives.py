@@ -5,6 +5,8 @@ import sys
 import zipfile
 from typing import Sequence, Set
 
+from source_inputs import package_examples
+
 
 def load_entries(path: Path) -> Set[str]:
     if not path.is_file():
@@ -57,7 +59,7 @@ def main(argv: Sequence[str]) -> int:
 
     for entries in (cpp_entries, py_entries):
         require_any(entries, ["docs/HW_ACCEL_RV1106.md"], "RV1106 hardware guide")
-        for guide in ("CHANGES_1_3_1.md", "MEDIA_INPUT.md", "USB.md", "GUI_TOUCH.md", "YOLO11_RV1106.md", "NPU_CLOCK.md", "images/touch-demo-dark.png",
+        for guide in ("EXAMPLES.md", "CHANGES_1_3_1.md", "MEDIA_INPUT.md", "USB.md", "GUI_TOUCH.md", "YOLO11_RV1106.md", "NPU_CLOCK.md", "images/touch-demo-dark.png",
                       "images/touch-vision.png", "images/touch-histogram.png",
                       "images/touch-ranges.png", "images/touch-gallery.png",
                       "images/touch-overview.png", "images/touch-npu-home.png"):
@@ -84,30 +86,15 @@ def main(argv: Sequence[str]) -> int:
                 raise RuntimeError(f"Invalid manifest setting for {component}")
             if (f"include/visiong/{header}" in cpp_entries) != (f"{component}=ON" in flags):
                 raise RuntimeError(f"Header does not match components: {header}")
-        for name, requirements in {
-            "media_pose": {"NPU=ON"},
-            "media_touch": {"NPU=ON", "GUI=ON"},
-            "ive_lk_tracker": {"IVE=ON"},
-            "gui_vision": {"GUI=ON"},
-            "usb_inference_pipeline": {"IVE=ON", "NPU=ON"},
-        }.items():
-            if (f"examples/{name}.py" in py_entries) != requirements.issubset(flags):
-                raise RuntimeError(f"Example does not match components: {name}")
-        for path in py_entries:
-            if path.startswith("examples/") and path.endswith(".py"):
-                compile(zf.read(path), path, "exec")
-        if "GUI=ON" in flags:
-            for example in ("gui_simple", "gui_input", "gui_widgets", "gui_vision"):
-                require_any(py_entries, [f"examples/{example}.py"], "touch example")
-        if "NPU=ON" in flags:
-            for example in ("yolo11_pose", "yolo11_seg", "npu_clock"):
-                require_any(py_entries, [f"examples/{example}.py"], "model example")
-            if "GUI=ON" in flags:
-                require_any(py_entries, ["examples/gui_inference.py"], "touch inference example")
-                require_any(py_entries, ["examples/gui_npu.py"], "touch clock example")
-        if "IVE=ON" in flags and "NPU=ON" in flags:
-            require_any(py_entries, ["examples/usb_inference_pipeline.py"], "USB pipeline example")
-            require_any(cpp_entries, ["examples/isp_ive_npu.cpp"], "camera consumer")
+        enabled = {line.split("=", 1)[0] for line in flags if line.endswith("=ON")}
+        for entries, suffix in ((py_entries, ".py"), (cpp_entries, ".cpp")):
+            expected = package_examples(enabled, suffix)
+            actual = {p for p in entries if p.startswith("examples/") and not p.endswith("/")}
+            if expected != actual:
+                raise RuntimeError(f"Examples differ from manifest: {sorted(expected ^ actual)}")
+        for name in sorted(package_examples(enabled, ".py")):
+            compile(zf.read(name), name, "exec")
+        if {"IVE", "NPU"} <= enabled:
             require_any(cpp_entries, ["include/visiong/npu/NPUPipeline.h"], "public async pipeline API")
     print(f"release archives look good: {cpp_zip.name}, {py_zip.name}")
     return 0

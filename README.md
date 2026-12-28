@@ -3,15 +3,6 @@
 
 # VisionG
 
-**1.3.1 · [更新与迁移](docs/CHANGES_1_3_1.md)**　旧 GUI 需要迁移，C++ 应用需重新编译。请成对更新 Python 包装和原生扩展。
-
-[板端接口和实测数据](docs/HW_ACCEL_RV1106.md) 说明了相机、ISP 和加速路径。默认 `sensor_mode="auto"` 保留全幅视场，按输出比例取景。需要高速开窗时显式选择 `sensor_mode="window"` 或指定档位。HDR 和原内核沿用全幅 IQ。
-
-- [图片和视频输入](docs/MEDIA_INPUT.md) 用 VigIDE 从电脑逐帧送图，复现相同的输入和时间线。
-- [触屏界面与键盘](docs/GUI_TOUCH.md) 包含 37 个组件，支持原图框选、点选、直方图、双端滑杆、虚拟列表和 VigIDE 模拟触摸。可直接运行[视觉调试示例](examples/gui_vision.py)。
-- [逐板测试 NPU 频率](docs/NPU_CLOCK.md) 可测量细分档，校验张量输出，选择和保存当前板子的设置。可用触屏或 VigIDE 操作。
-- [YOLO11n 姿态与实例分割](docs/YOLO11_RV1106.md) 说明 320 和 640 模型、掩膜、关节点、测量与导出方法。
-
 [简体中文](#zh-cn) | [English](#english)
 
 VisionG 是一个面向 Rockchip RV1103 / RV1106 设备的、以 Python 为优先接口的计算机视觉运行时。
@@ -35,6 +26,14 @@ VisionG 与开源硬件 **VisionG_SE**、VS Code 插件 **VigIDE** 配套使用�
 - Rockchip NPU 的 Python 封装与后处理辅助
 - [IVE 硬件图像处理与运动分析](docs/IVE.md)
 - 面向板端脚本、快速验证和部署的 Python 绑定
+
+## 示例与文档
+
+第一次运行可先用 [固定图像定位](examples/blobs_offline.py)，无需连接摄像头。接上相机后，可使用 [色块跟踪](examples/find_blobs.py) 或 [触屏取景](examples/gui_vision.py)。[示例索引](docs/EXAMPLES.md) 列出了运行条件与模型文件。
+
+- [相机与 ISP](docs/HW_ACCEL_RV1106.md) · [图片和视频输入](docs/MEDIA_INPUT.md) · [触屏界面](docs/GUI_TOUCH.md)
+- [YOLO11 姿态与实例分割](docs/YOLO11_RV1106.md) · [NPU 频率测试](docs/NPU_CLOCK.md)
+- [下载发行包与查看更新记录](https://github.com/yiex/visiong/releases)
 
 ## 开发板上 Python 部署方式
 
@@ -258,8 +257,6 @@ python3 scripts/check_release_archives.py dist/visiong_cpp.zip dist/visiong_pyth
 
 [简体中文](#zh-cn) | [English](#english)
 
-**1.3.1 migration.** The new [touch API](docs/GUI_TOUCH.md) replaces GUIManager. Rebuild C++ consumers and install the matching Python wrapper and extension together. See the [migration guide](docs/CHANGES_1_3_1.md) for camera defaults and optional firmware features.
-
 VisionG is a Python-first computer-vision runtime for Rockchip RV1103 / RV1106 devices.
 It organizes camera capture, display output, image processing, Rockchip NPU inference,
 and several embedded-device helper capabilities into a Python API that is more practical
@@ -282,6 +279,14 @@ and Python 3.11. Available features depend on the sensor, drivers and runtime ve
 - Python bindings for the Rockchip NPU plus post-processing helpers
 - [IVE hardware image processing and motion analysis](docs/IVE.md)
 - Python bindings intended for on-board scripting, rapid validation, and deployment
+
+## Examples and guides
+
+Start with [a generated image](examples/blobs_offline.py) on the board, then try [color tracking](examples/find_blobs.py) or [touch input](examples/gui_vision.py) with a camera. See the [example index](docs/EXAMPLES.md) for model files and requirements.
+
+- [Camera and ISP](docs/HW_ACCEL_RV1106.md) · [Media input](docs/MEDIA_INPUT.md) · [Touch interface](docs/GUI_TOUCH.md)
+- [YOLO11 pose and segmentation](docs/YOLO11_RV1106.md) · [NPU clock tests](docs/NPU_CLOCK.md)
+- [Downloads and release notes](https://github.com/yiex/visiong/releases)
 
 ## Python Deployment on the Board
 
