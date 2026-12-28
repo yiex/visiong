@@ -1,39 +1,88 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "internal/bindings_common.h"
 
+namespace {
+py::dict capture_dict(const CameraCaptureInfo& info, const std::array<int,2>& origin) {
+    return py::dict("hdr"_a=info.hdr, "flip_backend"_a=info.flip_backend,
+                    "flip"_a=info.flip, "mirror"_a=info.mirror,
+                    "crop_backend"_a=info.crop_backend, "capture_format"_a=info.capture_format,
+                    "sensor_origin"_a=origin, "sensor_mode"_a=info.sensor_mode, "sensor_width"_a=info.sensor_width,
+                    "sensor_height"_a=info.sensor_height, "sensor_max_fps"_a=info.sensor_max_fps,
+                    "crop"_a=info.crop, "stride"_a=info.stride, "buffers"_a=info.buffers,
+                    "yuv_range"_a=info.yuv_range,
+                    "frame_bytes"_a=info.frame_bytes, "sequence"_a=info.sequence,
+                    "capture_fps"_a=info.capture_fps, "dequeued"_a=info.dequeued,
+                    "sequence_gaps"_a=info.sequence_gaps,
+                    "timestamp_us"_a=info.timestamp_us, "dma_exports"_a=info.dma_exports,
+                    "dma_imports"_a=info.dma_imports,
+                    "cpu_copies"_a=info.cpu_copies, "skipped"_a=info.skipped,
+                    "pressure_copies"_a=info.pressure_copies,
+                    "damaged"_a=info.damaged, "requeue_errors"_a=info.requeue_errors);
+}
+}  // namespace
+
 void bind_camera(py::module_& m) {
     py::class_<Camera>(m, "Camera")
-        .def(py::init<int, int, const std::string&, bool, const std::string&, const std::string&>(),
+        .def_static("sensor_modes", []() {
+            py::list output;
+            for (const auto& m : Camera::sensor_modes())
+                output.append(py::dict("sensor_mode"_a=m.name, "width"_a=m.width,
+                                       "height"_a=m.height, "fps"_a=m.fps,
+                                       "hdr"_a=m.hdr, "iq_ready"_a=m.iq_ready));
+            return output;
+        }, "List driver timings. A reported nominal fps is not a measured frame rate.")
+        .def(py::init<int, int, const std::string&, bool, const std::string&, const std::string&,
+                      const std::string&, CameraIspRoi, CameraSubSize, CameraSensorOrigin>(),
              "target_width"_a,
              "target_height"_a,
              "format"_a = "yuv",
              "hdr"_a = false,
              "crop_mode"_a = "auto",
              "isp_path"_a = "auto",
-             "Create a camera stream. format: yuv, rgb, bgr, or gray. isp_path: auto, main, self, bypass, or /dev/videoN.")
+             "sensor_mode"_a = "auto",
+             "isp_roi"_a = py::none(), "sub_size"_a = py::none(), "sensor_origin"_a = py::none(),
+             "Create a camera stream. format: yuv (NV12), nv21, rgb, bgr, rgb565, or gray. "
+             "isp_path: auto, main, self, bypass, or /dev/videoN. "
+             "sensor_mode: auto (default) and full preserve the sensor field. Use window for automatic "
+             "high-rate center windows, or 720p90, 540p120, 480p126 or 640x640p105. HDR stays full. "
+             "isp_roi: optional even (x,y,w,h) input window. sub_size: (w,h) of the planned secondary. "
+             "sensor_origin: even (x,y) in native sensor pixels for a linear window, default centered.")
         .def(py::init<>())
         .def("init",
-             &Camera::init,
+             py::overload_cast<int, int, const std::string&, bool, const std::string&,
+                               const std::string&, const std::string&, CameraIspRoi, CameraSubSize, CameraSensorOrigin>(&Camera::init),
              "target_width"_a,
              "target_height"_a,
              "format"_a = "yuv",
              "hdr"_a = false,
              "crop_mode"_a = "auto",
              "isp_path"_a = "auto",
+             "sensor_mode"_a = "auto",
+             "isp_roi"_a = py::none(), "sub_size"_a = py::none(), "sensor_origin"_a = py::none(),
              py::call_guard<py::gil_scoped_release>(),
-             "Initialize the camera stream.")
+             "Initialize the camera stream. Use sensor_mode=\"window\" to opt in to high-rate sensor cropping.")
         .def("skip", &Camera::skip, "num_frames"_a = 10,
              py::call_guard<py::gil_scoped_release>(),
              "Reads and discards warmup frames.")
         .def("snapshot", &Camera::snapshot, py::return_value_policy::move,
              py::call_guard<py::gil_scoped_release>(),
              "Captures a single frame from the camera and returns an ImageBuffer.")
+        .def("snapshot_latest", &Camera::snapshot_latest, py::return_value_policy::move,
+             py::call_guard<py::gil_scoped_release>(),
+             "Read the newest queued frame, discarding stale frames before conversion.")
+        .def("capture_info", [](const Camera& camera) {
+            return capture_dict(camera.capture_info(), camera.get_sensor_origin());
+        }, "Return the negotiated capture path and V4L2 counters.")
+        .def("sub_capture_info", [](const Camera& camera) {
+            return capture_dict(camera.sub_capture_info(), camera.get_sensor_origin());
+        }, "Return capture diagnostics for the secondary output.")
         .def("sub", &Camera::sub,
              "target_width"_a = 640,
              "target_height"_a = 360,
              "format"_a = "auto",
              "crop_mode"_a = "auto",
              "isp_path"_a = "auto",
+             "isp_roi"_a = py::none(),
              py::return_value_policy::reference_internal,
              "Configures a secondary camera stream and returns self.")
         .def("snapshots",
@@ -49,12 +98,16 @@ void bind_camera(py::module_& m) {
                  return out;
              },
              "Captures the main stream and configured sub stream as (main, sub).")
+        .def("snapshots_sync", &Camera::snapshots_sync, "latest"_a = false, "max_drop"_a = 8,
+             py::call_guard<py::gil_scoped_release>(),
+             "Match ISP sequence and timestamp before conversion. Raise on mismatch.")
         .def("open_stream", &Camera::open_stream,
              "target_width"_a = 640,
              "target_height"_a = 360,
              "format"_a = "auto",
              "crop_mode"_a = "auto",
              "isp_path"_a = "auto",
+             "isp_roi"_a = py::none(),
              py::return_value_policy::move,
              "Advanced: opens another ISP output as a regular Camera.")
         .def("release", &Camera::release,
@@ -123,11 +176,11 @@ void bind_camera(py::module_& m) {
          "Sets the temporal (3D) denoise level. Range: [0, 100]. Raises ValueError on invalid input.")
 
     	.def("set_frame_rate", &Camera::set_frame_rate, "fps"_a,
-         "Sets the camera frame rate. Range: [10, 60] (or 0 for auto). Raises ValueError on invalid input.")
+         "Use 0 for RKAIQ auto, or a fixed frame rate from 10 up to the negotiated sensor limit.")
     	.def("set_power_line_frequency", &Camera::set_power_line_frequency, "mode"_a,
          "Sets anti-flicker mode ('50hz', '60hz', or 'off'). Raises ValueError on invalid mode.")
     	.def("set_flip", &Camera::set_flip, "flip"_a, "mirror"_a,
-         "Sets image flip (vertical) and mirror (horizontal).")
+         "Sets vertical flip and horizontal mirror for all streams. Both true rotate 180 degrees.")
         .def("get_saturation", &Camera::get_saturation, "Gets the current image saturation (0-255).")
         .def("get_contrast", &Camera::get_contrast, "Gets the current image contrast (0-255).")
         .def("get_brightness", &Camera::get_brightness, "Gets the current image brightness (0-255).")
@@ -135,6 +188,17 @@ void bind_camera(py::module_& m) {
         .def("get_hue", &Camera::get_hue, "Gets the current image hue (0-255).")
         .def("get_white_balance_mode", &Camera::get_white_balance_mode, "Gets the current white balance mode ('auto' or 'manual').")
         .def("get_white_balance_temperature", &Camera::get_white_balance_temperature, "Gets the current white balance color temperature.")
+        .def("get_exposure_info", [](const Camera& camera) {
+            CameraExposureInfo ae;
+            {
+                py::gil_scoped_release release;
+                ae = camera.get_exposure_info();
+            }
+            return py::dict("time_s"_a=ae.time_s, "analog_gain"_a=ae.analog_gain,
+                            "digital_gain"_a=ae.digital_gain, "isp_gain"_a=ae.isp_gain,
+                            "mean_luma"_a=ae.mean_luma, "reported_fps"_a=ae.reported_fps,
+                            "converged"_a=ae.converged, "at_limit"_a=ae.at_limit);
+        }, "Latest linear RKAIQ AE statistics. Not tied to an individual captured image.")
         .def("get_exposure_mode", &Camera::get_exposure_mode, "Gets the current exposure mode ('auto' or 'manual').")
         .def("get_exposure_time", &Camera::get_exposure_time, "Gets the current exposure time in seconds.")
         .def("get_exposure_gain", &Camera::get_exposure_gain, "Gets the current exposure gain.")
@@ -322,11 +386,23 @@ void bind_ive(py::module_& m) {
                    ", mv=(" + std::to_string(mv.mv_x) + "," + std::to_string(mv.mv_y) + ")>";
         });
 
-    py::class_<IVE, std::unique_ptr<IVE, py::nodelete>>(m, "IVE", "Hardware-accelerated image processing using Rockchip IVE.")
-        .def(py::init([]() {
-            return std::unique_ptr<IVE, py::nodelete>(&IVE::get_instance());
-        }), "Initializes and/or returns the global IVE processor instance.")
+    py::class_<IVE, std::shared_ptr<IVE>>(m, "IVE", "Hardware-accelerated image processing using Rockchip IVE.")
+        .def(py::init(&IVE::shared_instance),
+             "Share this thread's IVE processor. The handle remains valid after the thread exits.")
 
+        .def("stats", [](const IVE& ive) {
+            const auto stats = ive.stats();
+            return py::dict("gray_inputs_dma"_a=stats.gray_inputs_dma,
+                            "gray_inputs_copied"_a=stats.gray_inputs_copied,
+                            "gray_outputs_dma"_a=stats.gray_outputs_dma,
+                            "gray_outputs_copied"_a=stats.gray_outputs_copied,
+                            "pool_exhausted"_a=stats.pool_exhausted,
+                            "csc_inputs_dma"_a=stats.csc_inputs_dma,
+                            "csc_range_mapped"_a=stats.csc_range_mapped,
+                            "csc_inputs_copied"_a=stats.csc_inputs_copied,
+                            "csc_outputs_dma"_a=stats.csc_outputs_dma,
+                            "csc_outputs_copied"_a=stats.csc_outputs_copied);
+        }, "Lifetime counters for Gray8 and color conversion paths on this IVE instance.")
         .def_static("set_log_enabled", &IVE::set_log_enabled, "enabled"_a,
              "Enable or disable IVE internal logs (default off; env VISIONG_IVE_LOG=1 enables).")
         .def_static("is_log_enabled", &IVE::is_log_enabled,
@@ -487,10 +563,21 @@ void bind_ive(py::module_& m) {
              "Connected components with explicit connectivity and hardware area controls. Returns filtered Blob values.")
         .def("ncc_raw", &IVE::ncc_raw, "src1"_a, "src2"_a, py::call_guard<py::gil_scoped_release>(),
              "One native NCC operation. Returns integer (sum(A*B),sum(A*A),sum(B*B)); no mean subtraction or normalization is applied.")
+        .def("ncc_many", [](IVE& self, const ImageBuffer& frame, std::vector<py::object> templates) {
+            // Keep the actual Python owners alive even for a generator or a list
+            // another thread mutates while the blocking hardware calls run.
+            std::vector<std::reference_wrapper<const ImageBuffer>> images;
+            images.reserve(templates.size());
+            for (const auto& t : templates) images.emplace_back(t.cast<const ImageBuffer&>());
+            py::gil_scoped_release release;
+            return self.ncc_many(frame, images);
+        }, "frame"_a, "templates"_a,
+           "Score same-sized gray templates in order, preparing the frame once. Resize templates once before the loop.")
         .def("ncc",
              [](IVE& self, const ImageBuffer& src1, const ImageBuffer& src2, py::kwargs kwargs) {
                  bool auto_resize = true;
                  if (kwargs.contains("auto_resize")) auto_resize = kwargs["auto_resize"].cast<bool>();
+                 py::gil_scoped_release release;
                  if (src1.width == src2.width && src1.height == src2.height) {
                      return self.ncc(src1, src2);
                  }
@@ -502,7 +589,9 @@ void bind_ive(py::module_& m) {
              },
              "src1"_a, "src2"_a, py::return_value_policy::move,
              "Normalized cross-correlation. If sizes differ, set auto_resize=True (default) to resize src2 to src1 size.")
-        .def("csc", &IVE::csc, "src"_a, "mode"_a, "input_full_range"_a = false, py::return_value_policy::move, py::call_guard<py::gil_scoped_release>(), "Hardware color conversion. YUV input defaults to video range; set input_full_range=True for full-range YUV.")
+        .def("csc", &IVE::csc, "src"_a, "mode"_a, "input_full_range"_a = py::none(),
+             py::return_value_policy::move, py::call_guard<py::gil_scoped_release>(),
+             "Hardware conversion. Read the YUV range from the frame unless explicitly overridden.")
         .def("csc_bytes",
              [](IVE& self, py::bytes data, int width, int height, IVE_IMAGE_TYPE_E src_type,
                 IVE_IMAGE_TYPE_E dst_type, IVE_CSC_MODE_E mode, bool input_full_range, bool bgr_order, bool vu_order) {
@@ -528,30 +617,36 @@ void bind_ive(py::module_& m) {
         
         .def("yuv_to_rgb",
              [](IVE& self, const ImageBuffer& src, py::kwargs kwargs) {
-                 const bool input_full_range = kwargs.contains("input_full_range") && kwargs["input_full_range"].cast<bool>();
+                 const bool input_full_range = kwargs.contains("input_full_range") && !kwargs["input_full_range"].is_none()
+                     ? kwargs["input_full_range"].cast<bool>() : src.full_range_yuv();
                  if (kwargs.contains("mode")) {
                      IVE_CSC_MODE_E mode = kwargs["mode"].cast<IVE_CSC_MODE_E>();
+                     py::gil_scoped_release release;
                      return self.csc(src, mode, input_full_range);
                  }
                  bool full_range = true;
                  if (kwargs.contains("full_range")) full_range = kwargs["full_range"].cast<bool>();
+                 py::gil_scoped_release release;
                  return self.yuv_to_rgb(src, full_range, input_full_range);
              },
              "src"_a, py::return_value_policy::move,
-             "Converts video-range NV12/NV21 to RGB. full_range controls RGB output range; set input_full_range=True for full-range YUV input.")
+             "Convert NV12/NV21 to RGB. Set input_full_range to override the frame range.")
         .def("yuv_to_hsv",
              [](IVE& self, const ImageBuffer& src, py::kwargs kwargs) {
-                 const bool input_full_range = kwargs.contains("input_full_range") && kwargs["input_full_range"].cast<bool>();
+                 const bool input_full_range = kwargs.contains("input_full_range") && !kwargs["input_full_range"].is_none()
+                     ? kwargs["input_full_range"].cast<bool>() : src.full_range_yuv();
                  if (kwargs.contains("mode")) {
                      IVE_CSC_MODE_E mode = kwargs["mode"].cast<IVE_CSC_MODE_E>();
+                     py::gil_scoped_release release;
                      return self.csc(src, mode, input_full_range);
                  }
                  bool full_range = true;
                  if (kwargs.contains("full_range")) full_range = kwargs["full_range"].cast<bool>();
+                 py::gil_scoped_release release;
                  return self.yuv_to_hsv(src, full_range, input_full_range);
              },
              "src"_a, py::return_value_policy::move,
-             "Converts video-range NV12/NV21 to HSV888. Set input_full_range=True for full-range YUV input. H, S and V use [0,255].")
+             "Convert NV12/NV21 to HSV. Set input_full_range to override the frame range.")
         .def("rgb_to_yuv", &IVE::rgb_to_yuv, "src"_a, "full_range"_a = true, py::return_value_policy::move,
              py::call_guard<py::gil_scoped_release>(),
              "Converts RGB/BGR to NV12. full_range selects full-range YUV instead of video-range YUV.")

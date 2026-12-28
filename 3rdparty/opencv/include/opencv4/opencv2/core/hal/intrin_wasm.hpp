@@ -1,3 +1,4 @@
+// VisionG maintains the documentation in this copy of the OpenCV header.
 // This file is part of OpenCV project.
 // It is subject to the license terms in the LICENSE file found in the top-level directory
 // of this distribution and at http://opencv.org/license.html.
@@ -1173,7 +1174,6 @@ inline v_float64x2 v_abs(const v_float64x2& x)
     return v_float64x2(wasm_f64x2_abs(x.val));
 }
 
-// TODO: exp, log, sin, cos
 
 #define OPENCV_HAL_IMPL_WASM_BIN_FUNC(_Tpvec, func, intrin) \
 inline _Tpvec func(const _Tpvec& a, const _Tpvec& b) \

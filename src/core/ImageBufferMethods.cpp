@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "stb_image.h"
+#include <cstring>
 #include <iomanip>
 #include <ctime>
 #include "visiong/core/ImageBuffer.h"
@@ -7,6 +8,7 @@
 #include "visiong/core/RgaHelper.h"
 #include "core/internal/logger.h"
 #include "core/internal/rga_utils.h"
+#include "core/internal/pixel_layout.h"
 #include "im2d.hpp"
 #include <opencv2/imgproc.hpp>
 #include <opencv2/core.hpp>
@@ -117,7 +119,11 @@ void ImageBuffer::save_hsv_bin(const std::string& filepath) const {
     std::ofstream ofs(filepath, std::ios::binary);
     if (!ofs) throw std::runtime_error("save_hsv_bin: Failed to create " + filepath);
     visiong::bufstate::prepare_cpu_read(hsv_buf);
-    ofs.write(reinterpret_cast<const char*>(hsv_buf.get_data()), hsv_buf.get_size());
+    const auto* hsv = static_cast<const char*>(hsv_buf.get_data());
+    for (int row = 0; row < hsv_buf.height; ++row) {
+        ofs.write(hsv + size_t(row) * hsv_buf.w_stride * 3, size_t(hsv_buf.width) * 3);
+    }
+    if (!ofs) throw std::runtime_error("save_hsv_bin: failed to write " + filepath);
     ofs.close();
 
     VISIONG_LOG_DEBUG("ImageBuffer", "HSV raw data saved to: " << filepath
@@ -450,33 +456,15 @@ void ImageBuffer::save(const std::string& filepath, int quality) const {
 // Copy DMA-backed image data into compact CPU-owned storage.
 // 将 DMA 后端图像复制到紧凑的 CPU 自有存储中。
 ImageBuffer& ImageBuffer::copy_from_dma(const RgaDmaBuffer& dma_buf) {
-    width = dma_buf.get_width();
-    height = dma_buf.get_height();
-    format = static_cast<PIXEL_FORMAT_E>(dma_buf.get_mpi_format());
-    w_stride = width;
-    h_stride = height;
-
-    m_is_zero_copy = false;
-    m_mb_blk_handle_sptr = nullptr;
-    m_dma_buf_sptr = nullptr;
-
-    const int bpp = get_bpp_for_format(format);
-    if (bpp == 0) {
-        throw std::runtime_error("copy_from_dma: Unknown bpp for format.");
-    }
-
-    const size_t compact_width_bytes = static_cast<size_t>(width) * bpp / 8;
-    m_size = compact_width_bytes * height;
-    m_user_data.resize(m_size);
-
+    const int w = dma_buf.get_width(), h = dma_buf.get_height();
+    const auto fmt = static_cast<PIXEL_FORMAT_E>(dma_buf.get_mpi_format());
+    const int bpp = get_bpp_for_format(fmt);
+    const visiong::PixelLayout in(w, h, bpp, dma_buf.get_wstride(), dma_buf.get_hstride(), dma_buf.get_size());
+    const visiong::PixelLayout out(w, h, bpp, w, h);
+    std::vector<unsigned char> pixels(out.compact_bytes);
     visiong::bufstate::prepare_cpu_read(dma_buf);
-    copy_data_from_stride(
-        m_user_data.data(),
-        dma_buf.get_vir_addr(),
-        compact_width_bytes,
-        height,
-        dma_buf.get_wstride() * bpp / 8);
-
+    visiong::copy_pixels(pixels.data(), out, dma_buf.get_vir_addr(), in);
+    *this = ImageBuffer(w, h, fmt, std::move(pixels));
     return *this;
 }
 
@@ -520,163 +508,65 @@ const ImageBuffer& ImageBuffer::get_bgr_version() const {
     return *m_cached_bgr;
 }
 
-const ImageBuffer& ImageBuffer::get_gray_version() const {
-    if (this->format == visiong::kGray8Format) {
-        return *this;
+ImageBuffer& ImageBuffer::clear_chroma() {
+    if (!is_valid() || !visiong::is_yuv420sp_format(format))
+        throw std::invalid_argument("clear_chroma requires an NV12 or NV21 image");
+    const visiong::PixelLayout layout(width, height, 12, w_stride, h_stride, get_size());
+    visiong::bufstate::prepare_cpu_write(*this);
+    auto* uv = static_cast<uint8_t*>(get_data()) + layout.chroma_offset;
+    if (layout.pitch == layout.row_bytes) {
+        std::memset(uv, 128, layout.row_bytes * layout.chroma_rows);
+    } else {
+        for (size_t y = 0; y < layout.chroma_rows; ++y)
+            std::memset(uv + y * layout.pitch, 128, layout.row_bytes);
     }
-    if (!m_cached_gray) {
-        m_cached_gray = std::make_unique<ImageBuffer>(this->to_grayscale());
-    }
-    return *m_cached_gray;
+    visiong::bufstate::mark_cpu_write(*this);
+    return *this;
 }
 
+ImageBuffer ImageBuffer::luma() const {
+    const bool yuv = visiong::is_yuv420sp_format(format);
+    if (!is_valid() || (!yuv && format != visiong::kGray8Format))
+        throw std::invalid_argument("luma requires a GRAY8, NV12 or NV21 image");
+    const visiong::PixelLayout in(width, height, yuv ? 12 : 8, w_stride, h_stride, get_size());
+    auto owner = retain_storage();
+    // Keep the DMA allocation extent so Y and YUV share a single cache state.
+    // PixelLayout, not the backing allocation, defines the public plane shape.
+    ImageBuffer gray(width, height, visiong::kGray8Format, owner.get(),
+                     is_dma() || !yuv ? get_size() : in.chroma_offset, owner);
+    gray.w_stride = w_stride;
+    gray.h_stride = h_stride;
+    gray.m_dma_fd = m_dma_fd;
+    if (m_mb_blk != MB_INVALID_HANDLE) {
+        gray.m_mb_blk = m_mb_blk;
+        gray.m_mb_blk_handle_sptr = std::move(gray.m_external_keep_alive);
+    }
+    return gray;
+}
+
+const ImageBuffer& ImageBuffer::get_gray_version() const {
+    if (format == visiong::kGray8Format) return *this;
+    if (!m_cached_gray)
+        m_cached_gray = std::make_unique<ImageBuffer>(
+            visiong::is_yuv420sp_format(format) ? luma() : to_grayscale());
+    return *m_cached_gray;
+}
 
 ImageBuffer ImageBuffer::rotate(int angle_degrees) const {
     if (!is_valid()) throw std::runtime_error("rotate: invalid source image");
 
-    int transform_flag = 0;
-    switch (angle_degrees) {
-        case 90:  transform_flag = IM_HAL_TRANSFORM_ROT_90; break;
-        case 180: transform_flag = IM_HAL_TRANSFORM_ROT_180; break;
-        case 270: transform_flag = IM_HAL_TRANSFORM_ROT_270; break;
-        default:  throw std::invalid_argument("rotate: angle must be 90, 180, or 270.");
-    }
-
-    int new_width = (angle_degrees == 180) ? this->width : this->height;
-    int new_height = (angle_degrees == 180) ? this->height : this->width;
-    im_rect src_rect = {0, 0, this->width, this->height};
-    im_rect dst_rect = {0, 0, new_width, new_height};
-
-    // Zero-copy path: wrap source DMA and rotate directly via RGA.
-    // 零拷贝路径：封装源 DMA 并直接通过 RGA 旋转。
-    if (this->is_zero_copy() && this->get_dma_fd() >= 0) {
-        RgaDmaBuffer src_wrapper(this->get_dma_fd(), const_cast<void*>(this->get_data()), this->get_size(),
-                                this->width, this->height, static_cast<int>(this->format), this->w_stride, this->h_stride);
-        visiong::bufstate::prepare_device_read(src_wrapper, visiong::bufstate::BufferOwner::RGA);
-        auto dst_sptr = std::make_shared<RgaDmaBuffer>(new_width, new_height, static_cast<int>(this->format));
-        visiong::bufstate::prepare_device_write(*dst_sptr,
-                                                visiong::bufstate::BufferOwner::RGA,
-                                                visiong::bufstate::AccessIntent::Overwrite);
-        if (improcess(src_wrapper.get_buffer(), dst_sptr->get_buffer(), {}, src_rect, dst_rect, {}, transform_flag) != IM_STATUS_SUCCESS) {
-            throw std::runtime_error("RGA rotate (using improcess) failed");
-        }
-        ImageBuffer out(new_width, new_height, this->format, std::move(dst_sptr));
-        visiong::bufstate::mark_device_write(out, visiong::bufstate::BufferOwner::RGA);
-        return out;
-    }
-
-    RgaDmaBuffer src_dma(this->width, this->height, static_cast<int>(this->format));
-    int bpp = get_bpp_for_format(this->format);
-    copy_data_with_stride(src_dma.get_vir_addr(), src_dma.get_wstride() * bpp / 8, this->get_data(), this->w_stride * bpp / 8, this->height, this->width * bpp / 8);
-    visiong::bufstate::mark_cpu_write(src_dma);
-    visiong::bufstate::prepare_device_read(src_dma, visiong::bufstate::BufferOwner::RGA);
-
-    RgaDmaBuffer dst_dma(new_width, new_height, this->format);
-    visiong::bufstate::prepare_device_write(dst_dma,
-                                            visiong::bufstate::BufferOwner::RGA,
-                                            visiong::bufstate::AccessIntent::Overwrite);
-    if (improcess(src_dma.get_buffer(), dst_dma.get_buffer(), {}, src_rect, dst_rect, {}, transform_flag) != IM_STATUS_SUCCESS) {
-        throw std::runtime_error("RGA rotate (using improcess) failed");
-    }
-    visiong::bufstate::mark_device_write(dst_dma, visiong::bufstate::BufferOwner::RGA);
-    visiong::bufstate::prepare_cpu_read(dst_dma);
-
-    std::vector<unsigned char> new_data(static_cast<size_t>(new_width) * new_height * bpp / 8);
-    copy_data_from_stride(new_data.data(), dst_dma.get_vir_addr(),
-                          static_cast<size_t>(new_width) * bpp / 8, new_height,
-                          dst_dma.get_wstride() * bpp / 8);
-    return ImageBuffer(new_width, new_height, this->format, std::move(new_data));
+    if (angle_degrees != 90 && angle_degrees != 180 && angle_degrees != 270)
+        throw std::invalid_argument("rotate: angle must be 90, 180, or 270.");
+    return transform(angle_degrees == 180 ? width : height,
+                     angle_degrees == 180 ? height : width, format, {}, angle_degrees);
 }
 
 ImageBuffer ImageBuffer::flip(bool horizontal, bool vertical) const {
     if (!is_valid()) throw std::runtime_error("flip: invalid source image");
-    if (!horizontal && !vertical) return this->copy();
-
-    im_rect rect = {0, 0, this->width, this->height};
-
-    // Zero-copy path: run flip fully in DMA via RGA.
-    // 零拷贝路径：通过 RGA 在 DMA 上完成翻转。
-    if (this->is_zero_copy() && this->get_dma_fd() >= 0) {
-        auto do_one_flip = [this, &rect](int transform_flag) -> ImageBuffer {
-            RgaDmaBuffer src_wrapper(this->get_dma_fd(), const_cast<void*>(this->get_data()), this->get_size(),
-                                    this->width, this->height, static_cast<int>(this->format), this->w_stride, this->h_stride);
-            visiong::bufstate::prepare_device_read(src_wrapper, visiong::bufstate::BufferOwner::RGA);
-            auto dst_sptr = std::make_shared<RgaDmaBuffer>(this->width, this->height, static_cast<int>(this->format));
-            visiong::bufstate::prepare_device_write(*dst_sptr,
-                                                    visiong::bufstate::BufferOwner::RGA,
-                                                    visiong::bufstate::AccessIntent::Overwrite);
-            if (improcess(src_wrapper.get_buffer(), dst_sptr->get_buffer(), {}, rect, rect, {}, transform_flag) != IM_STATUS_SUCCESS) {
-                throw std::runtime_error("RGA flip failed");
-            }
-            ImageBuffer out(this->width, this->height, this->format, std::move(dst_sptr));
-            visiong::bufstate::mark_device_write(out, visiong::bufstate::BufferOwner::RGA);
-            return out;
-        };
-        if (horizontal && !vertical) return do_one_flip(IM_HAL_TRANSFORM_FLIP_H);
-        if (!horizontal && vertical) return do_one_flip(IM_HAL_TRANSFORM_FLIP_V);
-        // both: H then V
-        // 双向翻转：先水平再垂直。
-        ImageBuffer step1 = do_one_flip(IM_HAL_TRANSFORM_FLIP_H);
-        RgaDmaBuffer src2(step1.get_dma_fd(), const_cast<void*>(step1.get_data()), step1.get_size(),
-                         step1.width, step1.height, static_cast<int>(step1.format), step1.w_stride, step1.h_stride);
-        visiong::bufstate::prepare_device_read(src2, visiong::bufstate::BufferOwner::RGA);
-        auto dst2_sptr = std::make_shared<RgaDmaBuffer>(step1.width, step1.height, static_cast<int>(step1.format));
-        visiong::bufstate::prepare_device_write(*dst2_sptr,
-                                                visiong::bufstate::BufferOwner::RGA,
-                                                visiong::bufstate::AccessIntent::Overwrite);
-        if (improcess(src2.get_buffer(), dst2_sptr->get_buffer(), {}, rect, rect, {}, IM_HAL_TRANSFORM_FLIP_V) != IM_STATUS_SUCCESS) {
-            throw std::runtime_error("RGA vertical flip failed");
-        }
-        ImageBuffer out(step1.width, step1.height, step1.format, std::move(dst2_sptr));
-        visiong::bufstate::mark_device_write(out, visiong::bufstate::BufferOwner::RGA);
-        return out;
-    }
-
-    ImageBuffer current_step_img = this->copy();
-
-    if (horizontal) {
-        RgaDmaBuffer src_dma(current_step_img.width, current_step_img.height, static_cast<int>(current_step_img.format));
-        int bpp = get_bpp_for_format(current_step_img.format);
-        copy_data_with_stride(src_dma.get_vir_addr(), src_dma.get_wstride() * bpp / 8, current_step_img.get_data(), current_step_img.w_stride * bpp / 8, current_step_img.height, current_step_img.width * bpp / 8);
-        visiong::bufstate::mark_cpu_write(src_dma);
-        visiong::bufstate::prepare_device_read(src_dma, visiong::bufstate::BufferOwner::RGA);
-
-        RgaDmaBuffer dst_dma(current_step_img.width, current_step_img.height, current_step_img.format);
-        visiong::bufstate::prepare_device_write(dst_dma,
-                                                visiong::bufstate::BufferOwner::RGA,
-                                                visiong::bufstate::AccessIntent::Overwrite);
-        if (improcess(src_dma.get_buffer(), dst_dma.get_buffer(), {}, rect, rect, {}, IM_HAL_TRANSFORM_FLIP_H) != IM_STATUS_SUCCESS) {
-            throw std::runtime_error("RGA horizontal flip failed");
-        }
-        visiong::bufstate::mark_device_write(dst_dma, visiong::bufstate::BufferOwner::RGA);
-        visiong::bufstate::prepare_cpu_read(dst_dma);
-        std::vector<unsigned char> new_data(static_cast<size_t>(dst_dma.get_width()) * dst_dma.get_height() * bpp / 8);
-        copy_data_from_stride(new_data.data(), dst_dma.get_vir_addr(), (size_t)dst_dma.get_width() * bpp / 8, dst_dma.get_height(), dst_dma.get_wstride() * bpp / 8);
-        current_step_img = ImageBuffer(dst_dma.get_width(), dst_dma.get_height(), current_step_img.format, std::move(new_data));
-    }
-
-    if (vertical) {
-        RgaDmaBuffer src_dma(current_step_img.width, current_step_img.height, static_cast<int>(current_step_img.format));
-        int bpp = get_bpp_for_format(current_step_img.format);
-        copy_data_with_stride(src_dma.get_vir_addr(), src_dma.get_wstride() * bpp / 8, current_step_img.get_data(), current_step_img.w_stride * bpp / 8, current_step_img.height, current_step_img.width * bpp / 8);
-        visiong::bufstate::mark_cpu_write(src_dma);
-        visiong::bufstate::prepare_device_read(src_dma, visiong::bufstate::BufferOwner::RGA);
-
-        RgaDmaBuffer dst_dma(current_step_img.width, current_step_img.height, current_step_img.format);
-        visiong::bufstate::prepare_device_write(dst_dma,
-                                                visiong::bufstate::BufferOwner::RGA,
-                                                visiong::bufstate::AccessIntent::Overwrite);
-        if (improcess(src_dma.get_buffer(), dst_dma.get_buffer(), {}, rect, rect, {}, IM_HAL_TRANSFORM_FLIP_V) != IM_STATUS_SUCCESS) {
-            throw std::runtime_error("RGA vertical flip failed");
-        }
-        visiong::bufstate::mark_device_write(dst_dma, visiong::bufstate::BufferOwner::RGA);
-        visiong::bufstate::prepare_cpu_read(dst_dma);
-        std::vector<unsigned char> new_data(static_cast<size_t>(dst_dma.get_width()) * dst_dma.get_height() * bpp / 8);
-        copy_data_from_stride(new_data.data(), dst_dma.get_vir_addr(), (size_t)dst_dma.get_width() * bpp / 8, dst_dma.get_height(), dst_dma.get_wstride() * bpp / 8);
-        current_step_img = ImageBuffer(dst_dma.get_width(), dst_dma.get_height(), current_step_img.format, std::move(new_data));
-    }
-
-    return current_step_img;
+    if (!horizontal && !vertical) return copy();
+    if (horizontal && vertical) return rotate(180);
+    return transform_impl(width, height, format, {},
+                          horizontal ? IM_HAL_TRANSFORM_FLIP_H : IM_HAL_TRANSFORM_FLIP_V);
 }
 
 ImageBuffer ImageBuffer::copy() const {
@@ -690,6 +580,7 @@ ImageBuffer ImageBuffer::copy() const {
     cloned.w_stride = w_stride;
     cloned.h_stride = h_stride;
     cloned.format = format;
+    cloned.m_full_range = m_full_range;
 
     cloned.m_is_zero_copy = false;
     cloned.m_mb_blk_handle_sptr = nullptr;

@@ -4,19 +4,13 @@
 #include "visiong/common/pixel_format.h"
 #include "core/internal/logger.h"
 #include "modules/internal/font_support.h"
-#include "modules/internal/gui_render_utils.h"
+#include "modules/internal/gui_nuklear_config.h"
 
 #include <opencv2/core.hpp>
 #include <opencv2/imgproc.hpp>
 
-#define NK_INCLUDE_FIXED_TYPES
-#define NK_INCLUDE_STANDARD_IO
-#define NK_INCLUDE_DEFAULT_ALLOCATOR
-#define NK_INCLUDE_FONT_BAKING
-#define NK_INCLUDE_DEFAULT_FONT
-#include "nuklear.h"
-
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -689,33 +683,64 @@ ImageBuffer& ImageBuffer::draw_string(int x, int y, const std::string& text,
     uint8_t* y_base = (uint8_t*)this->get_data();
     uint8_t* uv_base = y_base + (w_stride * h_stride);
 
-    cv::Mat mask = cv::Mat::zeros(text_size.height + baseline + 4, text_size.width + 4, CV_8UC1);
-    cv::putText(mask, text, cv::Point(2, text_size.height + 2), cv::FONT_HERSHEY_SIMPLEX, scale, cv::Scalar(255), thickness, cv::LINE_AA);
-
-    for (int r = 0; r < mask.rows; r++) {
-        int target_y = y + r;
-        if (target_y < 0 || target_y >= height) continue;
-
-        uint8_t* mask_row = mask.ptr<uint8_t>(r);
-        for (int col = 0; col < mask.cols; ) {
-            if (mask_row[col] > 0) {
-                int start_col = col;
-                while (col < mask.cols && mask_row[col] > 0) col++;
-
-                int target_x = x + start_col - 2;
-                int run_len = col - start_col;
-
-                if (target_x < 0) { run_len += target_x; target_x = 0; }
-                if (target_x + run_len > width) run_len = width - target_x;
-
-                if (run_len > 0) {
-                    neon_fill_y_line(y_base + target_y * w_stride + target_x, run_len, c.y);
-                    neon_fill_uv_line(uv_base + (target_y/2) * w_stride + (target_x & ~1), run_len, c.u, c.v);
-                }
-            } else {
-                col++;
+    // The NV12 renderer uses a binary mask. Cache its uncolored horizontal
+    // runs, independent of frame lifetime, text position, clipping and color.
+    struct Run { uint16_t row, col, length; };
+    struct Label {
+        std::string text;
+        double scale = 0;
+        int thickness = 0;
+        std::vector<Run> runs;
+    };
+    constexpr size_t max_runs = 1024;
+    static thread_local std::array<Label, 8> labels;
+    static thread_local size_t slot = 0;
+    auto paint = [&](int row, int col, int length) {
+        const int64_t ty = int64_t(y) + row;
+        const int64_t tx = int64_t(x) + col - 2;
+        if (ty < 0 || ty >= height || tx >= width || tx + length <= 0) return;
+        const int left = static_cast<int>(std::max<int64_t>(0, tx));
+        const int visible = static_cast<int>(std::min<int64_t>(width, tx + length)) - left;
+        neon_fill_y_line(y_base + size_t(ty) * w_stride + left, visible, c.y);
+        neon_fill_uv_line(uv_base + (size_t(ty)/2) * w_stride + (left & ~1), visible, c.u, c.v);
+    };
+    const bool small = text.size() <= 128 && text_size.width <= UINT16_MAX-4 &&
+                       int64_t(text_size.height) + baseline <= UINT16_MAX-4;
+    if (small) {
+        for (const auto& label : labels) {
+            if (label.scale == scale && label.thickness == thickness && label.text == text) {
+                for (const auto& run : label.runs)
+                    paint(run.row, run.col, run.length);
+                return *this;
             }
         }
+    }
+
+    cv::Mat mask = cv::Mat::zeros(text_size.height + baseline + 4, text_size.width + 4, CV_8UC1);
+    cv::putText(mask, text, cv::Point(2, text_size.height + 2), cv::FONT_HERSHEY_SIMPLEX, scale, cv::Scalar(255), thickness, cv::LINE_AA);
+    Label* entry = small ? &labels[slot++ % labels.size()] : nullptr;
+    if (entry) {
+        entry->text.clear();
+        entry->runs.clear();
+    }
+    for (int r = 0; r < mask.rows; ++r) {
+        const auto* pixels = mask.ptr<uint8_t>(r);
+        int col = 0;
+        while (col < mask.cols) {
+            while (col < mask.cols && !pixels[col]) ++col;
+            if (col == mask.cols) break;
+            const int begin = col;
+            while (col < mask.cols && pixels[col]) ++col;
+            paint(r, begin, col - begin);
+            if (entry && entry->runs.size() == max_runs) entry = nullptr;
+            if (entry)
+                entry->runs.push_back({uint16_t(r), uint16_t(begin), uint16_t(col - begin)});
+        }
+    }
+    if (entry) {
+        entry->scale = scale;
+        entry->thickness = thickness;
+        entry->text = text;
     }
     return *this;
 }
@@ -756,7 +781,9 @@ ImageBuffer ImageBuffer::binarize(const std::string& method,
         if (pre_blur_kernel_size % 2 == 0) {
             throw std::invalid_argument("pre_blur_kernel_size must be an odd number.");
         }
-        cv::GaussianBlur(gray_mat, gray_mat, cv::Size(pre_blur_kernel_size, pre_blur_kernel_size), 0);
+        cv::Mat filtered;
+        cv::GaussianBlur(gray_mat, filtered, cv::Size(pre_blur_kernel_size, pre_blur_kernel_size), 0);
+        gray_mat = std::move(filtered);
     }
 
     cv::Mat binary_mat;
@@ -888,11 +915,10 @@ ImageBuffer& ImageBuffer::blend(const ImageBuffer& img_to_blend, int x_offset, i
     if (!this->is_valid() || !img_to_blend.is_valid()) {
         throw std::runtime_error("blend: Both source and destination images must be valid.");
     }
-    if (this->is_zero_copy()) {
-        *this = this->copy();
-    }
-    if (this->format != RK_FMT_BGR888) {
-        *this = this->to_format(RK_FMT_BGR888);
+    if (format != RK_FMT_BGR888) {
+        *this = to_format(RK_FMT_BGR888);
+    } else if (is_zero_copy()) {
+        *this = copy();
     }
     const ImageBuffer* src_rgba = &img_to_blend;
     ImageBuffer converted_src_owner;
@@ -901,6 +927,8 @@ ImageBuffer& ImageBuffer::blend(const ImageBuffer& img_to_blend, int x_offset, i
         src_rgba = &converted_src_owner;
     }
     
+    visiong::bufstate::prepare_cpu_read(*src_rgba);
+    ScopedCpuDrawWrite cpu_write(*this);
     int w = src_rgba->width;
     int h = src_rgba->height;
 

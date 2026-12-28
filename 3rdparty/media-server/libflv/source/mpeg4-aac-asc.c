@@ -422,7 +422,6 @@ static size_t mpeg4_aac_audio_specific_config_load3(struct mpeg4_bits_t* bits, s
 		if (2 == epConfig || 3 == epConfig)
 		{
 			// 1.8.2.1 Error protection specific configuration (p96)
-			// TODO: ErrorProtectionSpecificConfig();
 			assert(0);
 		}
 		if (3 == epConfig)
@@ -592,7 +591,6 @@ static size_t mpeg4_aac_stream_mux_config_load3(struct mpeg4_bits_t* bits, struc
 					/*latmBufferFullness[streamID[prog][lay]] =*/ (uint8_t)mpeg4_bits_read_n(bits, 8);
 					if (!allStreamsSameTimeFraming)
 					{
-						// fixme
 						//if ((AudioObjectType[lay] == 6 || AudioObjectType[lay] == 20) &&
 						//	(AudioObjectType[lay - 1] == 8 || AudioObjectType[lay - 1] == 24))
 						if( (aac->profile == 6 || aac->profile == 20) && (profile == 8 || profile == 24) )

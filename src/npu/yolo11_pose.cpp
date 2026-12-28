@@ -646,7 +646,7 @@ int post_process_yolo11_pose(rknn_app_context_t* app_ctx,
 }  // namespace
 
 int init_yolo11_pose_model(const char* model_path, rknn_app_context_t* app_ctx) {
-    return visiong::npu::rknn::init_zero_copy_model(model_path, app_ctx);
+    return visiong::npu::rknn::init_zero_copy_model(model_path, app_ctx, 9);
 }
 
 int release_yolo11_pose_model(rknn_app_context_t* app_ctx) {

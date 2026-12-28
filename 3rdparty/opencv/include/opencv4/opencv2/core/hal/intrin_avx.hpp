@@ -1,3 +1,4 @@
+// VisionG maintains the documentation in this copy of the OpenCV header.
 // This file is part of OpenCV project.
 // It is subject to the license terms in the LICENSE file found in the top-level directory
 // of this distribution and at http://opencv.org/license.html
@@ -596,7 +597,6 @@ inline v_int64x4 v256_blend(const v_int64x4& a, const v_int64x4& b)
 { return v_int64x4(v256_blend<m>(v_uint64x4(a.val), v_uint64x4(b.val)).val); }
 
 // shuffle
-// todo: emulate 64bit
 #define OPENCV_HAL_IMPL_AVX_SHUFFLE(_Tpvec, intrin)  \
     template<int m>                                  \
     inline _Tpvec v256_shuffle(const _Tpvec& a)      \
@@ -633,7 +633,6 @@ inline _Tpvec v256_alignr_64(const _Tpvec& a, const _Tpvec& b)
 { return _Tpvec(_mm256_alignr_epi8(a.val, b.val, 8)); }
 inline v_float64x4 v256_alignr_64(const v_float64x4& a, const v_float64x4& b)
 { return v_float64x4(_mm256_shuffle_pd(b.val, a.val, _MM_SHUFFLE(0, 0, 1, 1))); }
-// todo: emulate float32
 
 template<typename _Tpvec>
 inline _Tpvec v256_swap_halves(const _Tpvec& a)
@@ -1429,7 +1428,6 @@ inline v_float32x8 v_invsqrt(const v_float32x8& x)
 {
     v_float32x8 half = v_mul(x, v256_setall_f32(0.5));
     v_float32x8 t  = v_float32x8(_mm256_rsqrt_ps(x.val));
-    // todo: _mm256_fnmsub_ps
     t = v_mul(t, v_sub(v256_setall_f32(1.5), v_mul(v_mul(t, t), half)));
     return t;
 }

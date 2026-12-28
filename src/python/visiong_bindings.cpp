@@ -74,6 +74,7 @@ PYBIND11_MODULE(_visiong, m) {
     visiong::python::bind_lk_tracker_appearance(m);
 #endif
     bind_io_devices(m);
+    bind_usb(m);
     bind_pinmux(m);
 #if VISIONG_WITH_NPU
     bind_npu(m);

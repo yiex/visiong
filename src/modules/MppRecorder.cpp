@@ -165,13 +165,9 @@ static bool mpp_can_reuse_current(const MppEncoderManager& mpp, int channel_id, 
     if (mpp.getFormat(channel_id) != RK_FMT_YUV420SP)
         return false;
 
-    // The backend may align width and height internally, so allow larger sessions.
-    const int w_aligned = (in_width + 15) & ~15;
-    const int h_aligned = (in_height + 1) & ~1;
-    if (mpp.getWidth(channel_id) < w_aligned || mpp.getHeight(channel_id) < h_aligned)
-        return false;
-
-    return true;
+    // The encoder's visible dimensions are independent of the DMA pitch.
+    // Larger images cannot be appended under the existing MP4 track header.
+    return mpp.getWidth(channel_id) == in_width && mpp.getHeight(channel_id) == in_height;
 }
 
 } // namespace

@@ -1,3 +1,4 @@
+// VisionG maintains the documentation in this copy of the OpenCV header.
 /*M///////////////////////////////////////////////////////////////////////////////////////
 //
 //  IMPORTANT: READ BEFORE DOWNLOADING, COPYING, INSTALLING OR USING.
@@ -1032,7 +1033,6 @@ inline v_float64x2 v_abs(v_float64x2 x)
 { return v_float64x2(vabsq_f64(x.val)); }
 #endif
 
-// TODO: exp, log, sin, cos
 
 #define OPENCV_HAL_IMPL_NEON_BIN_FUNC(_Tpvec, func, intrin) \
 inline _Tpvec func(const _Tpvec& a, const _Tpvec& b) \

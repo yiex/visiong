@@ -21,7 +21,7 @@ class MppEncoderBackend {
 
     bool configure(const MppConfig& config);
     bool matches(const MppConfig& config) const;
-    bool encodeImage(const ImageBuffer& img, MppEncodedPacket& out_packet);
+    bool encodeImage(const ImageBuffer& img, MppEncodedPacket& out_packet, const MppJpegSink* sink = nullptr);
     bool encodeFrameInfo(const VIDEO_FRAME_INFO_S& frame, MppEncodedPacket& out_packet);
     bool requestIDR();
     void reset();
@@ -33,25 +33,10 @@ class MppEncoderBackend {
 
   private:
     bool initMpp(const MppConfig& config);
-    bool encodeMppBuffer(void* src_ptr,
-                         int src_width,
-                         int src_height,
-                         int src_hor_stride,
-                         PIXEL_FORMAT_E src_format,
-                         MppEncodedPacket& out_packet);
-    bool encodeCurrentFrame(void* input_buf,
-                            int frame_hor_stride,
-                            int frame_ver_stride,
-                            PIXEL_FORMAT_E src_format,
-                            bool imported_input,
-                            MppEncodedPacket& out_packet);
-    void copyYuv420SpToStride(unsigned char* dst,
-                              const unsigned char* src,
-                              int width,
-                              int height,
-                              int src_stride,
-                              int dst_stride,
-                              int dst_height) const;
+    struct Source;
+    bool encodeSource(const Source& src, MppEncodedPacket& out, const MppJpegSink* sink);
+    bool encodeCurrentFrame(void* input_buf, bool imported, bool& submitted,
+                            MppEncodedPacket& out, const MppJpegSink* sink);
     void logFailureOnce(const char* stage, int ret);
 
     MppConfig config_;
@@ -59,6 +44,7 @@ class MppEncoderBackend {
     int ver_stride_ = 0;
     bool configured_ = false;
     bool logged_failure_ = false;
+    bool import_enabled_ = true;
 
     void* ctx_ = nullptr;
     void* mpi_ = nullptr;

@@ -21,7 +21,8 @@ inline void dump_tensor_attr(const rknn_tensor_attr* attr) {
            get_qnt_type_string(attr->qnt_type), attr->zp, attr->scale);
 }
 
-inline int init_zero_copy_model(const char* model_path, rknn_app_context_t* app_ctx) {
+inline int init_zero_copy_model(const char* model_path, rknn_app_context_t* app_ctx,
+                                uint32_t blocked_outputs = 0) {
     if (model_path == nullptr || app_ctx == nullptr) {
         return -1;
     }
@@ -69,7 +70,11 @@ inline int init_zero_copy_model(const char* model_path, rknn_app_context_t* app_
     std::vector<rknn_tensor_attr> output_attrs(io_num.n_output);
     for (uint32_t i = 0; i < io_num.n_output; ++i) {
         output_attrs[i].index = i;
-        ret = rknn_query(ctx, RKNN_QUERY_NATIVE_NHWC_OUTPUT_ATTR, &output_attrs[i], sizeof(rknn_tensor_attr));
+        // Only the versioned split heads consume the driver's blocked layout.
+        // Asking for NHWC on the large 32-channel prototype loses rows on RV1106.
+        const auto query = io_num.n_output == blocked_outputs ?
+            RKNN_QUERY_NATIVE_OUTPUT_ATTR : RKNN_QUERY_NATIVE_NHWC_OUTPUT_ATTR;
+        ret = rknn_query(ctx, query, &output_attrs[i], sizeof(rknn_tensor_attr));
         if (ret != RKNN_SUCC) {
             printf("rknn_query OUTPUT_ATTR fail! ret=%d\n", ret);
             rknn_destroy(ctx);

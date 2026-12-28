@@ -238,7 +238,6 @@ PYBIND11_NOINLINE handle get_type_handle(const std::type_info& tp, bool throw_if
 
 inline bool try_incref(PyObject* obj) {
     // Tries to increment the reference count of an object if it's not zero.
-    // TODO: Use PyUnstable_TryIncref when available.
     // See https://github.com/python/cpython/issues/128844
 #ifdef Py_GIL_DISABLED
     // See
@@ -443,7 +442,6 @@ PYBIND11_NOINLINE void instance::allocate_layout() {
         // functions: Python is using pymalloc, which is designed to be
         // efficient for small allocations like the one we're doing here;
         // for larger allocations they are just wrappers around malloc.
-        // TODO: is this still true for pure Python 3.6?
         nonsimple.values_and_holders = (void**)PyMem_Calloc(space, sizeof(void*));
         if (!nonsimple.values_and_holders) {
             throw std::bad_alloc();

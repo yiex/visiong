@@ -1387,10 +1387,8 @@ inline object get_scope_module(handle scope) {
 
 PYBIND11_NAMESPACE_END(detail)
 
-// TODO: After the deprecated constructors are removed, this macro can be simplified by
-//       inheriting ctors: `using Parent::Parent`. It's not an option right now because
-//       the `using` statement triggers the parent deprecation warning even if the ctor
-//       isn't even used.
+// Inheriting the parent constructors with a using declaration triggers a
+// deprecation warning even when the deprecated overloads are unused.
 #define PYBIND11_OBJECT_COMMON(Name, Parent, CheckFun)                                                       \
   public:                                                                                                    \
     PYBIND11_DEPRECATED("Use reinterpret_borrow<" #Name ">() or reinterpret_steal<" #Name ">()")             \

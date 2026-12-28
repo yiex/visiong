@@ -487,7 +487,6 @@ FMP4_NEXT_FRAGMENT:
 	mov_buffer_read(&reader->mov.io, ptr, sample->bytes);
 	if (mov_buffer_error(&reader->mov.io))
 	{
-		// TODO: user free buffer
 		return mov_buffer_error(&reader->mov.io);
 	}
 

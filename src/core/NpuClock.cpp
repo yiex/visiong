@@ -19,6 +19,8 @@
 
 #include <fcntl.h>
 #include <unistd.h>
+#include <sys/ioctl.h>
+#include "internal/vg_clock_uapi.h"
 
 namespace visiong::pinmux {
 
@@ -101,6 +103,14 @@ std::vector<uint32_t> read_dt_be32_array(const std::string& path) {
         values.push_back(v);
     }
     return values;
+}
+
+bool clock_info(vg_clock_info* info) {
+    const int fd = ::open("/dev/rknpu", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    const int result = ::ioctl(fd, VG_CLOCK_INFO, info);
+    ::close(fd);
+    return result == 0 && info->version == 2 && info->count && info->count <= VG_CLOCK_CAP;
 }
 
 bool ensure_debugfs_mounted() {
@@ -281,13 +291,23 @@ NpuClockStatus NpuClock::status() const {
         s.assigned_rate_hz = assigned[0];
     }
 
-    s.debugfs_available = ensure_debugfs_mounted();
+    vg_clock_info info{};
+    const bool managed = clock_info(&info);
+    s.debugfs_available = managed ? std::filesystem::exists(kDebugfsClkDir, ec) :
+        (::access("/usr/sbin/vg-npu", X_OK) ? ensure_debugfs_mounted() :
+                                            std::filesystem::exists(kDebugfsClkDir, ec));
     if (s.debugfs_available) {
         (void)read_text_u32(kClkRknnRatePath, &s.current_rate_hz);
         (void)read_text_u32(kClkNpuRootRatePath, &s.npu_root_rate_hz);
         (void)read_text_u32(kClk500mSrcRatePath, &s.clk500m_src_rate_hz);
     }
 
+    if (managed) {
+        s.current_rate_hz = s.npu_root_rate_hz = info.rate;
+        s.note = "VisionG clock control available. Use tune_npu() or vg-npu test while idle.";
+        return s;
+    }
+    if (!s.current_rate_hz) (void)read_text_u32("/proc/rknpu/freq", &s.current_rate_hz);
     if (!s.npu_node_present) {
         s.note = "NPU DT node /npu@ff660000 is missing.";
     } else if (!s.overlay_configfs_available) {
@@ -304,13 +324,16 @@ NpuClockStatus NpuClock::status() const {
 }
 
 std::vector<uint32_t> NpuClock::supported_rates_hz() const {
+    vg_clock_info info{};
+    if (clock_info(&info)) return {info.rates, info.rates + info.count};
+    if (::access("/usr/sbin/vg-npu", X_OK) == 0) return {};
     return std::vector<uint32_t>(kSupportedRatesHz.begin(), kSupportedRatesHz.end());
 }
 
 std::vector<uint32_t> NpuClock::supported_rates_mhz() const {
     std::vector<uint32_t> out;
     out.reserve(kSupportedRatesHz.size());
-    for (const uint32_t rate_hz : kSupportedRatesHz) {
+    for (const uint32_t rate_hz : supported_rates_hz()) {
         out.push_back(rate_hz / 1000000u);
     }
     return out;
@@ -363,6 +386,10 @@ NpuClockApplyResult NpuClock::set_rate(uint32_t rate_hz,
         throw std::invalid_argument("NPU rate must be > 0 Hz.");
     }
 
+    vg_clock_info info{};
+    if (::access("/usr/sbin/vg-npu", X_OK) == 0 || clock_info(&info)) {
+        throw std::runtime_error("Managed NPU clock: use tune_npu(max_mhz=..., apply=True) or vg-npu test --apply. DT overlays are disabled here.");
+    }
     if (!allow_unsafe_rate && !is_supported_rate(rate_hz)) {
         throw std::invalid_argument("Unsupported NPU rate " + std::to_string(rate_hz) +
                                     " Hz. Supported rates: " + join_uints(supported_rates_hz()));
@@ -493,4 +520,3 @@ bool NpuClock::request_reboot() const {
 }
 
 }  // namespace visiong::pinmux
-

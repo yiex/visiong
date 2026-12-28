@@ -35,6 +35,7 @@ public:
     int get_wstride() const { return m_wstride; }
     int get_hstride() const { return m_hstride; }
     int get_fd() const { return m_fd; }
+    bool owns_storage() const noexcept { return m_is_owner; }
     int get_width() const { return m_width; }
     int get_height() const { return m_height; }
     int get_mpi_format() const { return m_mpi_format; }

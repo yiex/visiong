@@ -87,7 +87,6 @@ static void rtsp_udp_session_destroy(struct rtsp_udp_session_t* session)
 	transport = (struct rtsp_udp_transport_t*)session->transport;
 	rtsp_transport_udp_release(transport);
 
-	// TODO: reuse rtsp server
 	if (session->rtsp)
 	{
 		rtsp_server_destroy(session->rtsp);

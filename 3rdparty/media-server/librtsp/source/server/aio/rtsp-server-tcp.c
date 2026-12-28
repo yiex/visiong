@@ -82,7 +82,6 @@ static void rtsp_session_onrecv(void* param, int code, size_t bytes)
 				session->rtsp_need_more_data = code;
 				if (0 == code)
 				{
-					// TODO: pipeline remain data
 					assert(bytes > remain);
 					assert(0 == remain || '$' == *(end - remain));
 				}
@@ -124,7 +123,6 @@ static int rtsp_session_send(void* ptr, const void* data, size_t bytes)
 	session = (struct rtsp_session_t *)ptr;
 	//return aio_tcp_transport_send(session->aio, data, bytes);
 
-	// TODO: send multiple rtp packet once time
 	return bytes == socket_send(session->socket, data, bytes, 0) ? 0 : -1;
 }
 

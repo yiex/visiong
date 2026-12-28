@@ -53,7 +53,7 @@ typedef struct rknn_app_context_t {
     rknn_tensor_attr* input_attrs;
     rknn_tensor_attr* output_attrs;
     rknn_tensor_mem* input_mems[1];
-    rknn_tensor_mem* output_mems[9];
+    rknn_tensor_mem* output_mems[16];  // Per-stride heads plus segmentation prototypes.
     int model_width;
     int model_height;
     int model_channel;

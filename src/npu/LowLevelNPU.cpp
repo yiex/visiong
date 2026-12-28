@@ -4,12 +4,16 @@
 
 #include "visiong/core/RgaHelper.h"
 #include "core/internal/rga_utils.h"
+#include "core/internal/rga_source.h"
+#include "core/internal/pixel_layout.h"
 #include "visiong/core/BufferStateMachine.h"
 #include "rknn_api.h"
 #include "common/internal/dma_alloc.h"
 #include "im2d.h"
 #include "visiong/common/pixel_format.h"
 #include "common/internal/string_utils.h"
+#include "internal/tensor_rows.h"
+#include <type_traits>
 #include <dlfcn.h>
 
 #include <algorithm>
@@ -35,12 +39,6 @@ struct LowLevelNPUImpl {
 };
 
 namespace {
-
-struct SourceDmaContext {
-    std::unique_ptr<RgaDmaBuffer> uploaded_dma;
-    std::unique_ptr<RgaDmaBuffer> wrapped_dma;
-    const RgaDmaBuffer* current = nullptr;
-};
 
 size_t tensor_type_size_bytes_impl(rknn_tensor_type type) {
     switch (type) {
@@ -230,48 +228,21 @@ bool parse_hwc_from_attr(const rknn_tensor_attr& attr, int* h, int* w, int* c) {
     return false;
 }
 
-bool build_strided_input_copy_plan(const rknn_tensor_attr& attr,
-                                   size_t elem_size,
-                                   int* dst_stride_bytes,
-                                   int* src_stride_bytes,
-                                   int* row_count,
-                                   size_t* packed_bytes) {
-    if (dst_stride_bytes == nullptr || src_stride_bytes == nullptr ||
-        row_count == nullptr || packed_bytes == nullptr) {
-        return false;
-    }
-    if (elem_size == 0 || attr.w_stride == 0 || attr.size_with_stride == 0 || attr.size_with_stride == attr.size) {
-        return false;
-    }
-
-    int h = 0;
-    int w = 0;
-    int c = 0;
-    if (!parse_hwc_from_attr(attr, &h, &w, &c)) {
-        return false;
-    }
-
-    int batch = 1;
-    if (attr.fmt == RKNN_TENSOR_NHWC) {
-        for (uint32_t i = 0; i + 3 < attr.n_dims; ++i) {
-            batch *= std::max(1, static_cast<int>(attr.dims[i]));
-        }
-        *src_stride_bytes = static_cast<int>(w * c * static_cast<int>(elem_size));
-        *dst_stride_bytes = static_cast<int>(std::max(1u, attr.w_stride) * c * static_cast<uint32_t>(elem_size));
-        *row_count = batch * h;
-    } else if (attr.fmt == RKNN_TENSOR_NCHW) {
-        for (uint32_t i = 0; i + 3 < attr.n_dims; ++i) {
-            batch *= std::max(1, static_cast<int>(attr.dims[i]));
-        }
-        *src_stride_bytes = static_cast<int>(w * static_cast<int>(elem_size));
-        *dst_stride_bytes = static_cast<int>(std::max(1u, attr.w_stride) * static_cast<uint32_t>(elem_size));
-        *row_count = batch * c * h;
-    } else {
-        return false;
-    }
-
-    *packed_bytes = static_cast<size_t>(*src_stride_bytes) * static_cast<size_t>(std::max(0, *row_count));
-    return (*dst_stride_bytes > *src_stride_bytes) && (*packed_bytes > 0);
+visiong::TensorRows build_strided_input_copy_plan(const rknn_tensor_attr& attr,
+                                                  size_t elem_size, size_t capacity) {
+    using visiong::TensorRows;
+    if (!elem_size || (!attr.w_stride && !attr.h_stride) || !attr.size_with_stride ||
+        attr.size_with_stride == attr.size) return TensorRows::flat(capacity);
+    int h = 0, w = 0, c = 0;
+    if (!parse_hwc_from_attr(attr, &h, &w, &c)) return TensorRows::flat(capacity);
+    if (w < 1 || h < 1 || c < 1) throw std::invalid_argument("Invalid tensor dimensions");
+    size_t planes = 1;
+    for (uint32_t i = 0; i + 3 < attr.n_dims; ++i)
+        planes = TensorRows::product(planes, attr.dims[i]);
+    if (attr.fmt == RKNN_TENSOR_NHWC) elem_size = TensorRows::product(c, elem_size);
+    else planes = TensorRows::product(planes, c);
+    return TensorRows::image(w, h, attr.w_stride ? attr.w_stride : w, attr.h_stride ? attr.h_stride : h,
+                             elem_size, planes, capacity);
 }
 
 int query_input_attr_with_fallback(rknn_context ctx, uint32_t index, rknn_tensor_attr* attr) {
@@ -318,18 +289,6 @@ int query_output_attr_with_fallback(rknn_context ctx, uint32_t index, rknn_tenso
         }
     }
     return ret;
-}
-
-void upload_image_to_dma(const ImageBuffer& image, RgaDmaBuffer& dma) {
-    const int bpp = get_bpp_for_format(static_cast<int>(image.format));
-    copy_data_with_stride(
-        dma.get_vir_addr(),
-        dma.get_wstride() * bpp / 8,
-        image.get_data(),
-        image.w_stride * bpp / 8,
-        image.height,
-        image.width * bpp / 8);
-    visiong::bufstate::mark_cpu_write(dma);
 }
 
 template <typename T>
@@ -728,33 +687,13 @@ void LowLevelNPU::set_input_buffer(int index,
                                     " (" + std::to_string(bytes) + " > " + std::to_string(capacity) + ").");
     }
 
-    if (zero_pad) {
-        std::memset(mem->virt_addr, 0, capacity);
-    }
+    auto plan = build_strided_input_copy_plan(attr, tensor_type_size_bytes_impl(attr.type), capacity);
+    // Preserve the existing raw byte API for callers supplying pre-padded storage.
+    if (bytes > plan.packed) plan = visiong::TensorRows::flat(capacity);
+    plan.write(mem->virt_addr, bytes, zero_pad, [data](void* dst, size_t start, size_t size) {
+        std::memmove(dst, static_cast<const uint8_t*>(data) + start, size);
+    });
 
-    const size_t elem_size = tensor_type_size_bytes_impl(attr.type);
-    int dst_stride_bytes = 0;
-    int src_stride_bytes = 0;
-    int row_count = 0;
-    size_t packed_bytes = 0;
-    const bool use_strided_copy =
-        build_strided_input_copy_plan(attr, elem_size, &dst_stride_bytes, &src_stride_bytes, &row_count, &packed_bytes) &&
-        bytes <= packed_bytes && packed_bytes < capacity;
-
-    if (bytes > 0) {
-        if (use_strided_copy) {
-            std::vector<uint8_t> packed(packed_bytes, 0);
-            std::memcpy(packed.data(), data, bytes);
-            copy_data_with_stride(mem->virt_addr,
-                                  dst_stride_bytes,
-                                  packed.data(),
-                                  src_stride_bytes,
-                                  row_count,
-                                  src_stride_bytes);
-        } else {
-            std::memcpy(mem->virt_addr, data, bytes);
-        }
-    }
     if (mem->fd >= 0) {
         const auto view = visiong::bufstate::make_dma_view(mem->fd, mem->virt_addr, mem->size);
         visiong::bufstate::mark_cpu_write(view);
@@ -789,121 +728,37 @@ void LowLevelNPU::set_input_from_float(int index,
         throw std::runtime_error("LowLevelNPU: unsupported input tensor type at index " + std::to_string(idx));
     }
 
-    const size_t capacity_elems = static_cast<size_t>(mem->size) / elem_size;
-    const size_t copy_elems = std::min(count, capacity_elems);
-
-    if (zero_pad) {
-        std::memset(mem->virt_addr, 0, mem->size);
-    }
-
-    int dst_stride_bytes = 0;
-    int src_stride_bytes = 0;
-    int row_count = 0;
-    size_t packed_bytes = 0;
-    const bool use_strided_copy =
-        build_strided_input_copy_plan(attr, elem_size, &dst_stride_bytes, &src_stride_bytes, &row_count, &packed_bytes) &&
-        packed_bytes < static_cast<size_t>(mem->size);
-    std::vector<uint8_t> packed;
-    void* write_ptr = mem->virt_addr;
-    if (use_strided_copy) {
-        packed.assign(packed_bytes, 0);
-        write_ptr = packed.data();
-    }
-
+    const auto plan = build_strided_input_copy_plan(attr, elem_size, mem->size);
+    if (count > plan.packed / elem_size)
+        throw std::invalid_argument("LowLevelNPU: too many float elements for the input tensor");
     const bool affine_qnt = quantize_if_needed && (attr.qnt_type == RKNN_TENSOR_QNT_AFFINE_ASYMMETRIC);
     const float scale = (attr.scale == 0.0f) ? 1.0f : attr.scale;
-
-    switch (attr.type) {
-        case RKNN_TENSOR_FLOAT32: {
-            std::memcpy(write_ptr, data, copy_elems * sizeof(float));
-            break;
-        }
-        case RKNN_TENSOR_FLOAT16: {
-            uint16_t* dst = static_cast<uint16_t*>(write_ptr);
-            for (size_t i = 0; i < copy_elems; ++i) {
-                dst[i] = float_to_half_bits(data[i]);
+    plan.write(mem->virt_addr, count * elem_size, zero_pad, [&](void* dst, size_t start, size_t size) {
+        const float* src = data + start / elem_size;
+        const size_t n = size / elem_size;
+        const auto convert = [&](auto* out) {
+            using Value = std::remove_pointer_t<decltype(out)>;
+            for (size_t i = 0; i < n; ++i) {
+                const double raw = affine_qnt ? double(src[i]) / double(scale) + double(attr.zp) : double(src[i]);
+                out[i] = clamp_round_cast<Value>(raw);
             }
-            break;
+        };
+        switch (attr.type) {
+            case RKNN_TENSOR_FLOAT32: std::memmove(dst, src, size); break;
+            case RKNN_TENSOR_FLOAT16:
+                for (size_t i = 0; i < n; ++i)
+                    static_cast<uint16_t*>(dst)[i] = float_to_half_bits(src[i]);
+                break;
+            case RKNN_TENSOR_INT8: convert(static_cast<int8_t*>(dst)); break;
+            case RKNN_TENSOR_UINT8: convert(static_cast<uint8_t*>(dst)); break;
+            case RKNN_TENSOR_INT16: convert(static_cast<int16_t*>(dst)); break;
+            case RKNN_TENSOR_UINT16: convert(static_cast<uint16_t*>(dst)); break;
+            case RKNN_TENSOR_INT32: convert(static_cast<int32_t*>(dst)); break;
+            case RKNN_TENSOR_UINT32: convert(static_cast<uint32_t*>(dst)); break;
+            default: throw std::runtime_error("LowLevelNPU: set_input_from_float does not support target type " +
+                                              std::string(get_type_string(attr.type)) + ".");
         }
-        case RKNN_TENSOR_INT8: {
-            int8_t* dst = static_cast<int8_t*>(write_ptr);
-            for (size_t i = 0; i < copy_elems; ++i) {
-                const double raw = affine_qnt
-                                       ? static_cast<double>(data[i]) / static_cast<double>(scale) +
-                                             static_cast<double>(attr.zp)
-                                       : static_cast<double>(data[i]);
-                dst[i] = clamp_round_cast<int8_t>(raw);
-            }
-            break;
-        }
-        case RKNN_TENSOR_UINT8: {
-            uint8_t* dst = static_cast<uint8_t*>(write_ptr);
-            for (size_t i = 0; i < copy_elems; ++i) {
-                const double raw = affine_qnt
-                                       ? static_cast<double>(data[i]) / static_cast<double>(scale) +
-                                             static_cast<double>(attr.zp)
-                                       : static_cast<double>(data[i]);
-                dst[i] = clamp_round_cast<uint8_t>(raw);
-            }
-            break;
-        }
-        case RKNN_TENSOR_INT16: {
-            int16_t* dst = static_cast<int16_t*>(write_ptr);
-            for (size_t i = 0; i < copy_elems; ++i) {
-                const double raw = affine_qnt
-                                       ? static_cast<double>(data[i]) / static_cast<double>(scale) +
-                                             static_cast<double>(attr.zp)
-                                       : static_cast<double>(data[i]);
-                dst[i] = clamp_round_cast<int16_t>(raw);
-            }
-            break;
-        }
-        case RKNN_TENSOR_UINT16: {
-            uint16_t* dst = static_cast<uint16_t*>(write_ptr);
-            for (size_t i = 0; i < copy_elems; ++i) {
-                const double raw = affine_qnt
-                                       ? static_cast<double>(data[i]) / static_cast<double>(scale) +
-                                             static_cast<double>(attr.zp)
-                                       : static_cast<double>(data[i]);
-                dst[i] = clamp_round_cast<uint16_t>(raw);
-            }
-            break;
-        }
-        case RKNN_TENSOR_INT32: {
-            int32_t* dst = static_cast<int32_t*>(write_ptr);
-            for (size_t i = 0; i < copy_elems; ++i) {
-                const double raw = affine_qnt
-                                       ? static_cast<double>(data[i]) / static_cast<double>(scale) +
-                                             static_cast<double>(attr.zp)
-                                       : static_cast<double>(data[i]);
-                dst[i] = clamp_round_cast<int32_t>(raw);
-            }
-            break;
-        }
-        case RKNN_TENSOR_UINT32: {
-            uint32_t* dst = static_cast<uint32_t*>(write_ptr);
-            for (size_t i = 0; i < copy_elems; ++i) {
-                const double raw = affine_qnt
-                                       ? static_cast<double>(data[i]) / static_cast<double>(scale) +
-                                             static_cast<double>(attr.zp)
-                                       : static_cast<double>(data[i]);
-                dst[i] = clamp_round_cast<uint32_t>(raw);
-            }
-            break;
-        }
-        default:
-            throw std::runtime_error("LowLevelNPU: set_input_from_float does not support target type " +
-                                     std::string(get_type_string(attr.type)) + ".");
-    }
-
-    if (use_strided_copy) {
-        copy_data_with_stride(mem->virt_addr,
-                              dst_stride_bytes,
-                              packed.data(),
-                              src_stride_bytes,
-                              row_count,
-                              src_stride_bytes);
-    }
+    });
 
     if (mem->fd >= 0) {
         const auto view = visiong::bufstate::make_dma_view(mem->fd, mem->virt_addr, mem->size);
@@ -914,37 +769,13 @@ void LowLevelNPU::set_input_from_float(int index,
         sync_input_to_device_locked(idx);
     }
 }
-SourceDmaContext prepare_source_dma(const ImageBuffer& image) {
-    SourceDmaContext ctx;
-    if (image.is_zero_copy() && image.get_dma_fd() >= 0) {
-        ctx.wrapped_dma = std::make_unique<RgaDmaBuffer>(
-            image.get_dma_fd(),
-            const_cast<void*>(image.get_data()),
-            image.get_size(),
-            image.width,
-            image.height,
-            static_cast<int>(image.format),
-            image.w_stride,
-            image.h_stride);
-        ctx.current = ctx.wrapped_dma.get();
-        return ctx;
-    }
-
-    ctx.uploaded_dma = std::make_unique<RgaDmaBuffer>(
-        image.width,
-        image.height,
-        static_cast<int>(image.format));
-    upload_image_to_dma(image, *ctx.uploaded_dma);
-    ctx.current = ctx.uploaded_dma.get();
-    return ctx;
-}
-
 void LowLevelNPU::set_input_image(int index,
                                   const ImageBuffer& image,
                                   const std::string& color_order,
                                   bool keep_aspect,
                                   int pad_value,
-                                  bool driver_convert) {
+                                  bool driver_convert,
+                                  bool fast) {
     std::lock_guard<std::mutex> lock(m_impl->mutex);
     const int idx = check_input_index_locked(index);
 
@@ -986,75 +817,69 @@ void LowLevelNPU::set_input_image(int index,
         throw std::invalid_argument("LowLevelNPU: color_order must be 'rgb' or 'bgr'.");
     }
 
-    ImageBuffer converted_image;
-    const ImageBuffer* source = &image;
-    if (image.format != target_format) {
-        converted_image = image.to_format(target_format);
-        source = &converted_image;
-    }
-
     const uint8_t pad_u8 = static_cast<uint8_t>(std::max(0, std::min(255, pad_value)));
 
+    const int w_stride = attr.w_stride > 0 ? static_cast<int>(attr.w_stride) : model_w;
+    const int h_stride = attr.h_stride > 0 ? static_cast<int>(attr.h_stride) : model_h;
+    const auto* memory = m_impl->input_mems[idx];
+    if (!memory || attr.fmt != RKNN_TENSOR_NHWC || tensor_type_size_bytes_impl(attr.type) != 1)
+        throw std::invalid_argument("LowLevelNPU: set_input_image needs packed NHWC byte input");
+    const visiong::PixelLayout tensor(model_w, model_h, 24, w_stride, h_stride, memory->size);
     const bool can_try_direct_rga =
         (m_impl->input_mems[idx] != nullptr && m_impl->input_mems[idx]->fd >= 0 && m_impl->input_mems[idx]->virt_addr != nullptr);
 
+    // Without resampling a direct color conversion produces the same bytes.
+    // Keep conversion before YUV scaling unless explicitly asked to trade
+    // chroma-edge fidelity for one pass, as in ImageBuffer::transform.
+    const bool exact = image.width == model_w && image.height == model_h;
+    const bool pad_only = keep_aspect && image.width <= model_w && image.height <= model_h &&
+                          (image.width == model_w || image.height == model_h);
+    const bool yuv = visiong::is_yuv420sp_format(image.format);
+    const bool direct = image.format == RK_FMT_RGB888 || image.format == RK_FMT_BGR888 ||
+                        (yuv && (fast || exact || pad_only));
+    ImageBuffer converted;
+    const ImageBuffer* source = &image;
+    auto convert = [&] {
+        if (source->format != target_format) {
+            converted = image.to_format(target_format);
+            source = &converted;
+        }
+    };
+    if (!direct) convert();
     if (can_try_direct_rga) {
         try {
-            SourceDmaContext src_dma_ctx = prepare_source_dma(*source);
-            const int w_stride = (attr.w_stride > 0) ? static_cast<int>(attr.w_stride) : model_w;
-            const int h_stride = (attr.h_stride > 0) ? static_cast<int>(attr.h_stride) : model_h;
-            RgaDmaBuffer dst_dma(
-                m_impl->input_mems[idx]->fd,
-                m_impl->input_mems[idx]->virt_addr,
-                m_impl->input_mems[idx]->size,
-                model_w,
-                model_h,
-                static_cast<int>(target_format),
-                w_stride,
-                h_stride);
-
-            if (keep_aspect) {
-                rga_letterbox_op(*src_dma_ctx.current,
-                                 dst_dma,
-                                 std::make_tuple(pad_u8, pad_u8, pad_u8),
-                                 src_dma_ctx.uploaded_dma != nullptr,
-                                 false);
+            const visiong::RgaSource src(*source);
+            RgaDmaBuffer dst(memory->fd, memory->virt_addr, memory->size, model_w, model_h,
+                             static_cast<int>(target_format), w_stride, h_stride);
+            if (keep_aspect && !exact) {
+                rga_letterbox_op(*src.current, dst, std::make_tuple(pad_u8, pad_u8, pad_u8),
+                                 src.uploaded, false, source->full_range_yuv());
             } else {
-                visiong::bufstate::prepare_device_read(*src_dma_ctx.current, visiong::bufstate::BufferOwner::RGA);
-                visiong::bufstate::prepare_device_write(dst_dma,
-                                                        visiong::bufstate::BufferOwner::RGA,
-                                                        visiong::bufstate::AccessIntent::Overwrite);
-                if (imresize(src_dma_ctx.current->get_buffer(), dst_dma.get_buffer()) != IM_STATUS_SUCCESS) {
-                    throw std::runtime_error("LowLevelNPU: RGA imresize failed.");
-                }
-                visiong::bufstate::mark_device_write(dst_dma, visiong::bufstate::BufferOwner::RGA);
+                using namespace visiong::bufstate;
+                prepare_device_read(*src.current, BufferOwner::RGA);
+                prepare_device_write(dst, BufferOwner::RGA, AccessIntent::Overwrite);
+                const auto target = rga_rgb_target(dst.get_buffer(), source->full_range_yuv());
+                const im_rect from{0, 0, source->width, source->height}, to{0, 0, model_w, model_h};
+                if (improcess(src.current->get_buffer(), target, {}, from, to, {}, IM_SYNC) != IM_STATUS_SUCCESS)
+                    throw std::runtime_error("LowLevelNPU: direct RGA image input failed.");
+                mark_device_write(dst, BufferOwner::RGA);
             }
-            visiong::bufstate::prepare_device_read(dst_dma, visiong::bufstate::BufferOwner::NPU);
+            visiong::bufstate::prepare_device_read(dst, visiong::bufstate::BufferOwner::NPU);
             return;
-        } catch (...) {
-            // Fallback to CPU copy path below. / 回退 以 CPU 复制 路径 below.
+        } catch (const std::exception&) {
+            // Retry with the original conversion order and bounded row copy.
         }
     }
-
+    convert();
     ImageBuffer prepared = keep_aspect ? source->letterbox(model_w, model_h, std::make_tuple(pad_u8, pad_u8, pad_u8))
                                        : source->resize(model_w, model_h);
 
-    const int bpp = get_bpp_for_format(static_cast<int>(prepared.format));
-    const int dst_w_stride = ((attr.w_stride > 0) ? static_cast<int>(attr.w_stride) : model_w) * bpp / 8;
-    const int src_w_stride = prepared.w_stride * bpp / 8;
-    const int row_bytes = model_w * bpp / 8;
-
-    if (m_impl->input_mems[idx] == nullptr || m_impl->input_mems[idx]->virt_addr == nullptr) {
+    if (!memory->virt_addr)
         throw std::runtime_error("LowLevelNPU: input memory is unavailable for set_input_image fallback.");
-    }
-
+    const visiong::PixelLayout src(prepared.width, prepared.height, 24, prepared.w_stride,
+                                   prepared.h_stride, prepared.get_size());
     visiong::bufstate::prepare_cpu_read(prepared);
-    copy_data_with_stride(m_impl->input_mems[idx]->virt_addr,
-                          dst_w_stride,
-                          prepared.get_data(),
-                          src_w_stride,
-                          model_h,
-                          row_bytes);
+    visiong::copy_pixels(memory->virt_addr, tensor, prepared.get_data(), src);
     if (m_impl->input_mems[idx]->fd >= 0) {
         const auto view = visiong::bufstate::make_dma_view(m_impl->input_mems[idx]->fd,
                                                            m_impl->input_mems[idx]->virt_addr,
@@ -1136,68 +961,90 @@ void LowLevelNPU::wait(int timeout_ms) {
     }
 }
 
-std::vector<uint8_t> LowLevelNPU::output_bytes(int index,
-                                               bool with_stride,
-                                               bool sync_from_device) const {
+namespace {
+
+struct TensorOutput {
+    const rknn_tensor_attr& attr;
+    const rknn_tensor_mem* mem;
+
+    TensorOutput(const LowLevelNPUImpl& state, int idx)
+        : attr(state.output_attrs[idx]), mem(state.output_mems[idx]) {
+        if (!mem || !mem->virt_addr)
+            throw std::runtime_error("LowLevelNPU: output memory is unavailable at index " + std::to_string(idx));
+    }
+
+    size_t byte_count(bool stride) const {
+        const size_t bytes = stride ? attr.size_with_stride : attr.size;
+        if (bytes) return std::min<size_t>(mem->size, bytes);
+        const size_t unit = tensor_type_size_bytes_impl(attr.type);
+        if (!unit) return 0;
+        return std::min<size_t>(attr.n_elems, mem->size / unit) * unit;
+    }
+
+    size_t float_count() const {
+        const size_t unit = tensor_type_size_bytes_impl(attr.type);
+        if (!unit) throw std::runtime_error("LowLevelNPU: unsupported output tensor type");
+        return std::min<size_t>(attr.n_elems, mem->size / unit);
+    }
+};
+
+} // namespace
+
+size_t LowLevelNPU::output_byte_count(int index, bool with_stride) const {
     std::lock_guard<std::mutex> lock(m_impl->mutex);
-    const int idx = check_output_index_locked(index);
-
-    if (sync_from_device) {
-        sync_output_from_device_locked(idx);
-    }
-
-    const rknn_tensor_attr& attr = m_impl->output_attrs[idx];
-    const rknn_tensor_mem* mem = m_impl->output_mems[idx];
-    if (mem == nullptr || mem->virt_addr == nullptr) {
-        throw std::runtime_error("LowLevelNPU: output memory is unavailable at index " + std::to_string(idx));
-    }
-
-    uint32_t bytes = with_stride ? attr.size_with_stride : attr.size;
-    if (bytes == 0) {
-        const size_t elem_size = tensor_type_size_bytes_impl(attr.type);
-        bytes = static_cast<uint32_t>(attr.n_elems * elem_size);
-    }
-    bytes = std::min(bytes, mem->size);
-
-    std::vector<uint8_t> out(bytes);
-    if (bytes > 0) {
-        std::memcpy(out.data(), mem->virt_addr, bytes);
-    }
-    return out;
+    return TensorOutput(*m_impl, check_output_index_locked(index)).byte_count(with_stride);
 }
 
-std::vector<float> LowLevelNPU::output_float(int index,
-                                             bool dequantize_if_needed,
-                                             bool sync_from_device) const {
+void LowLevelNPU::copy_output_bytes(int index, void* data, size_t bytes,
+                                    bool with_stride, bool sync_from_device) const {
     std::lock_guard<std::mutex> lock(m_impl->mutex);
     const int idx = check_output_index_locked(index);
+    const TensorOutput tensor(*m_impl, idx);
+    if (bytes != tensor.byte_count(with_stride) || (bytes && !data))
+        throw std::invalid_argument("LowLevelNPU: output byte buffer size mismatch");
+    if (sync_from_device) sync_output_from_device_locked(idx);
+    if (bytes) std::memmove(data, tensor.mem->virt_addr, bytes);
+}
 
-    if (sync_from_device) {
-        sync_output_from_device_locked(idx);
-    }
+std::vector<uint8_t> LowLevelNPU::output_bytes(int index, bool with_stride, bool sync_from_device) const {
+    std::lock_guard<std::mutex> lock(m_impl->mutex);
+    const int idx = check_output_index_locked(index);
+    const TensorOutput tensor(*m_impl, idx);
+    if (sync_from_device) sync_output_from_device_locked(idx);
+    const auto* p = static_cast<const uint8_t*>(tensor.mem->virt_addr);
+    return {p, p + tensor.byte_count(with_stride)};
+}
 
-    const rknn_tensor_attr& attr = m_impl->output_attrs[idx];
-    const rknn_tensor_mem* mem = m_impl->output_mems[idx];
-    if (mem == nullptr || mem->virt_addr == nullptr) {
-        throw std::runtime_error("LowLevelNPU: output memory is unavailable at index " + std::to_string(idx));
-    }
+size_t LowLevelNPU::output_float_count(int index) const {
+    std::lock_guard<std::mutex> lock(m_impl->mutex);
+    return TensorOutput(*m_impl, check_output_index_locked(index)).float_count();
+}
 
-    const size_t elem_size = tensor_type_size_bytes_impl(attr.type);
-    if (elem_size == 0) {
-        throw std::runtime_error("LowLevelNPU: unsupported output tensor type at index " + std::to_string(idx));
-    }
+std::vector<float> LowLevelNPU::output_float(int index, bool dequantize_if_needed,
+                                             bool sync_from_device) const {
+    std::vector<float> values(output_float_count(index));
+    copy_output_float(index, values.data(), values.size(), dequantize_if_needed, sync_from_device);
+    return values;
+}
 
-    const size_t mem_elems = static_cast<size_t>(mem->size) / elem_size;
-    const size_t count = std::min(static_cast<size_t>(attr.n_elems), mem_elems);
-
-    std::vector<float> out(count, 0.0f);
+void LowLevelNPU::copy_output_float(int index, float* out, size_t count,
+                                    bool dequantize_if_needed, bool sync_from_device) const {
+    std::lock_guard<std::mutex> lock(m_impl->mutex);
+    const int idx = check_output_index_locked(index);
+    const TensorOutput tensor(*m_impl, idx);
+    if (count != tensor.float_count() || (count && !out))
+        throw std::invalid_argument("LowLevelNPU: output float buffer size mismatch");
+    if (sync_from_device) sync_output_from_device_locked(idx);
+    if (!count) return;
+    const auto& attr = tensor.attr;
+    const auto* mem = tensor.mem;
     const bool affine_qnt = dequantize_if_needed && (attr.qnt_type == RKNN_TENSOR_QNT_AFFINE_ASYMMETRIC);
     const float scale = (attr.scale == 0.0f) ? 1.0f : attr.scale;
 
     switch (attr.type) {
         case RKNN_TENSOR_FLOAT32: {
             const float* src = static_cast<const float*>(mem->virt_addr);
-            std::memcpy(out.data(), src, count * sizeof(float));
+            std::memmove(out, src, count * sizeof(float));
             break;
         }
         case RKNN_TENSOR_FLOAT16: {
@@ -1274,7 +1121,6 @@ std::vector<float> LowLevelNPU::output_float(int index,
                                      std::string(get_type_string(attr.type)) + ".");
     }
 
-    return out;
 }
 
 int LowLevelNPU::input_dma_fd(int index) const {

@@ -59,7 +59,7 @@ int mov_udta_meta_write(const struct mov_udta_meta_t* meta, void* data, int byte
 	mov_buffer_write(&w, "covr", 4);
 	mov_buffer_w32(&w, meta->cover_size + 16);
 	mov_buffer_write(&w, "data", 4);
-	mov_buffer_w32(&w, 0); // TODO track tag
+	mov_buffer_w32(&w, 0); // Unspecified track number.
 	mov_buffer_w32(&w, 0);
 	mov_buffer_write(&w, meta->cover, meta->cover_size);
 

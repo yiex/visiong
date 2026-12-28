@@ -5,9 +5,12 @@
 #include "visiong/core/ImageBuffer.h"
 #include "rk_mpi_ive.h"
 
+#include <array>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -54,9 +57,25 @@ struct IVEMotionVector {
 // Singleton wrapper for Rockchip IVE hardware operators. / Rockchip IVE 硬件算子的单例封装。
 class IVE {
 public:
+    // One engine per calling thread. Use shared_instance() if the handle can
+    // outlive its creating thread (Python bindings, worker hand-offs).
     static IVE& get_instance();
+    static std::shared_ptr<IVE> shared_instance();
     ~IVE();
 
+    struct TransferStats {
+        uint64_t gray_inputs_dma = 0;
+        uint64_t gray_inputs_copied = 0;
+        uint64_t gray_outputs_dma = 0;
+        uint64_t gray_outputs_copied = 0;
+        uint64_t pool_exhausted = 0;
+        uint64_t csc_inputs_dma = 0;
+        uint64_t csc_range_mapped = 0;
+        uint64_t csc_inputs_copied = 0;
+        uint64_t csc_outputs_dma = 0;
+        uint64_t csc_outputs_copied = 0;
+    };
+    TransferStats stats() const;
     static void set_log_enabled(bool enabled);
     static bool is_log_enabled();
 
@@ -127,8 +146,11 @@ public:
     std::vector<Blob> ccl_config(const ImageBuffer& src, int min_area, IVE_CCL_MODE_E mode,
                                  uint16_t init_area_threshold, uint16_t step);
     double ncc(const ImageBuffer& src1, const ImageBuffer& src2);
+    // Synchronous. One frame, ordered, equal-sized gray templates, no implicit resizing.
+    std::vector<double> ncc_many(const ImageBuffer& frame,
+        const std::vector<std::reference_wrapper<const ImageBuffer>>& templates);
     std::tuple<uint64_t, uint64_t, uint64_t> ncc_raw(const ImageBuffer& src1, const ImageBuffer& src2);
-    ImageBuffer csc(const ImageBuffer& src, IVE_CSC_MODE_E mode, bool input_full_range = false);
+    ImageBuffer csc(const ImageBuffer& src, IVE_CSC_MODE_E mode, std::optional<bool> input_full_range = {});
     // Compact byte layouts; planar and 422 layouts use CPU layout bridges around one hardware CSC.
     // 紧凑字节布局；平面与 422 布局通过 CPU 布局桥接配合一次硬件 CSC。
     std::vector<uint8_t> csc_bytes(
@@ -137,8 +159,8 @@ public:
         bool bgr_order = false, bool vu_order = false);
 
     // Color-space conversion helpers. / 色彩空间转换辅助函数。
-    ImageBuffer yuv_to_rgb(const ImageBuffer& src, bool full_range = true, bool input_full_range = false);
-    ImageBuffer yuv_to_hsv(const ImageBuffer& src, bool full_range = true, bool input_full_range = false);
+    ImageBuffer yuv_to_rgb(const ImageBuffer& src, bool full_range = true, std::optional<bool> input_full_range = {});
+    ImageBuffer yuv_to_hsv(const ImageBuffer& src, bool full_range = true, std::optional<bool> input_full_range = {});
     ImageBuffer rgb_to_yuv(const ImageBuffer& src, bool full_range = true);
     ImageBuffer rgb_to_hsv(const ImageBuffer& src, bool full_range = true);
 
@@ -226,12 +248,20 @@ private:
 
     void ensure_buffers(int width, int height);
     void release_buffers();
-    void create_and_check_buffer(
-        std::unique_ptr<IVE_IMAGE_S>& img,
-        IVE_IMAGE_TYPE_E type,
-        int width,
-        int height,
-        const std::string& name);
+    enum class Slot { In1, In2, Out1, Out2, S16A, S16B, U16, U64, Count };
+    IVE_IMAGE_S* scratch(Slot slot);
+    static void reserve(std::unique_ptr<IVE_MEM_INFO_S>& block, size_t bytes);
+    IVE_MEM_INFO_S* workspace(size_t bytes = 0);
+    void ensure_lk();
+    void ensure_corners(bool candidates, bool results);
+
+    struct GrayOutput {
+        IVE_IMAGE_S image{};
+        ImageBuffer owner;
+    };
+    IVE_IMAGE_S gray_input(const ImageBuffer& src, Slot slot = Slot::In1);
+    GrayOutput gray_output();
+    ImageBuffer finish_gray(GrayOutput& output);
     void copy_to_ive_buffer(const ImageBuffer& src, IVE_IMAGE_S* dst);
     ImageBuffer copy_from_ive_buffer(const IVE_IMAGE_S* src, int expected_w = 0, int expected_h = 0);
     ImageBuffer morph_op(const ImageBuffer& src, bool is_dilate, int kernel_size);
@@ -239,21 +269,15 @@ private:
         const ImageBuffer& src, const ImageBuffer* factor, IVEModel& model,
         int max_models, bool first_frame, bool return_matched);
 
-    std::mutex m_mutex;
+    mutable std::mutex m_mutex;
     int m_width = 0;
     int m_height = 0;
 
     // Reused image buffers. / 复用的图像缓冲区。
-    std::unique_ptr<IVE_IMAGE_S> m_img_u8c1_in1;
-    std::unique_ptr<IVE_IMAGE_S> m_img_u8c1_in2;
-    std::unique_ptr<IVE_IMAGE_S> m_img_u8c1_out1;
-    std::unique_ptr<IVE_IMAGE_S> m_img_u8c1_out2;
-    std::unique_ptr<IVE_IMAGE_S> m_img_s16c1_out1;
-    std::unique_ptr<IVE_IMAGE_S> m_img_s16c1_out2;
-    std::unique_ptr<IVE_IMAGE_S> m_img_u16c1_in1;
-    std::unique_ptr<IVE_IMAGE_S> m_img_u64c1_out1;
-
-    // Reused workspace / metadata buffers. / 复用的工作区 / 元数据缓冲区。
+    TransferStats m_stats;
+    bool m_use_dma = true;
+    std::array<IVE_IMAGE_S, static_cast<size_t>(Slot::Count)> m_scratch{};
+    std::array<ImageBuffer, 3> m_gray_pool;
     std::unique_ptr<IVE_MEM_INFO_S> m_mem_info;
     std::unique_ptr<IVE_MEM_INFO_S> m_lk_pts_mem;
     std::unique_ptr<IVE_MEM_INFO_S> m_lk_next_pts_mem;

@@ -1,3 +1,4 @@
+// VisionG maintains the documentation in this copy of the OpenCV header.
 // This file is part of OpenCV project.
 // It is subject to the license terms in the LICENSE file found in the top-level directory
 // of this distribution and at http://opencv.org/license.html
@@ -15,7 +16,6 @@ CV_CPU_OPTIMIZATION_HAL_NAMESPACE_BEGIN
 
 /** Types **/
 #if CV__SIMD_FORWARD == 1024
-// [todo] 1024
 #error "1024-long ops not implemented yet"
 #elif CV__SIMD_FORWARD == 512
 // 512

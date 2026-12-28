@@ -18,7 +18,7 @@ This repository keeps only files that are either:
 - `src/{common,core,modules,python}/internal/`
 - `src/npu/internal/tracking/`
 - `src/modules/internal/gui_nuklear_config.h`
-- `src/modules/internal/gui_nuklear_style.*`
+- `src/modules/internal/gui_touch_*.{cpp,h}`
 - `3rdparty/apriltag/`
 - `3rdparty/quirc/`
 - `3rdparty/media-server/` subsets listed in `CMakeLists.txt`
@@ -77,7 +77,7 @@ These are intentionally not stored in the source tree. Provide them via `--sdk-r
 
 - repository-local SDK header snapshots under `include/`
 - SDK-derived source/helper trees such as `3rdparty/allocator/`, `3rdparty/ive/`, `3rdparty/librga/`, and `3rdparty/rockchip_samples/`
-- project examples and unit-test scaffolding
+- unlisted examples, model weights and board firmware. Only the SDK samples and the existing visiong_hw module sources listed in `scripts/source_inputs.py` are staged from `examples/` and `drivers/`.
 - upstream demo/test directories from vendored dependencies
 - unused upstream build-system files (`Makefile`, `Android.mk`, Visual Studio/Xcode projects)
 - legacy `src/*.cc` under project-owned code
@@ -86,11 +86,13 @@ These are intentionally not stored in the source tree. Provide them via `--sdk-r
 ## Repeatable checks
 
 ```bash
-./scripts/audit_build_inputs.py
+python3 -B scripts/audit_build_inputs.py
 ./scripts/audit_dependency_policy.py
 ./scripts/audit_binary_release_policy.py
 ./scripts/audit_spdx_headers.py
 ./scripts/audit_source_release.py /path/to/visiong-source.zip
 ```
+
+For an extracted public source release, run `python3 -B scripts/audit_build_inputs.py --source-only` in place of the first check. It requires the prebuilt OpenCV and target Python trees to be absent.
 
 The scripts verify required paths, forbidden paths, retained third-party license files, and that no repo-local SDK header snapshots or binary artifacts leak into the public source release.

@@ -2,13 +2,65 @@
 #ifndef VISIONG_CORE_CAMERA_H
 #define VISIONG_CORE_CAMERA_H
 
+#include <array>
+#include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "visiong/core/ImageBuffer.h"
+#include "visiong/core/ExposureInfo.h"
 
 struct CameraImpl;
+
+// Active ISP input coordinates (x, y, width, height), before path scaling.
+// A requested region is strict: the output must never silently use another field.
+using CameraIspRoi = std::optional<std::array<int, 4>>;
+
+// Reserve a sensor field large enough for a later sub() or open_stream().
+using CameraSubSize = std::optional<std::array<int, 2>>;
+
+// Optional top-left in native, unmirrored sensor coordinates. RGGB needs even offsets.
+using CameraSensorOrigin = std::optional<std::array<int, 2>>;
+
+struct CameraSensorMode {
+    std::string name;
+    int width, height, fps;
+    bool hdr, iq_ready;
+};
+
+// Per-output diagnostics. crop uses the ISP input to the path resizer, in pixels.
+struct CameraCaptureInfo {
+    std::string crop_backend;
+    std::string capture_format;
+    std::string yuv_range;  // "full", "limited", "unknown" or empty for packed RGB.
+    std::string sensor_mode;
+    std::string flip_backend;
+    bool hdr = false;
+    bool flip = false;
+    bool mirror = false;
+    int sensor_width = 0;
+    int sensor_height = 0;
+    int sensor_max_fps = 0;  // From RKAIQ static sensor metadata. Zero means unknown.
+    std::array<int, 4> crop{};
+    int stride = 0;
+    int buffers = 0;
+    uint64_t frame_bytes = 0;
+    uint64_t sequence = 0;
+    uint64_t timestamp_us = 0;
+    uint64_t dma_exports = 0;
+    uint64_t dma_imports = 0;
+    uint64_t cpu_copies = 0;
+    uint64_t pressure_copies = 0;
+    uint64_t skipped = 0;
+    uint64_t damaged = 0;
+    uint64_t requeue_errors = 0;
+    uint64_t dequeued = 0;
+    uint64_t sequence_gaps = 0;
+    double capture_fps = 0;  // Last 16 valid DQBUF intervals, including skip().
+};
 
 class Camera {
 public:
@@ -18,6 +70,15 @@ public:
            bool hdr_enabled = false,
            const std::string& crop_mode = "auto",
            const std::string& isp_path = "auto");
+    // auto preserves the sensor field. Only "window" or an explicit high-rate
+    // profile requests a centered sensor window. HDR always keeps full field.
+    static std::vector<CameraSensorMode> sensor_modes();
+    Camera(int target_width, int target_height, const std::string& format, bool hdr_enabled,
+           const std::string& crop_mode, const std::string& isp_path, const std::string& sensor_mode,
+           CameraIspRoi isp_roi = std::nullopt, CameraSubSize sub_size = std::nullopt);
+    Camera(int target_width, int target_height, const std::string& format, bool hdr_enabled,
+           const std::string& crop_mode, const std::string& isp_path, const std::string& sensor_mode,
+           CameraIspRoi isp_roi, CameraSubSize sub_size, CameraSensorOrigin sensor_origin);
     Camera();
     ~Camera();
 
@@ -32,18 +93,31 @@ public:
               bool hdr_enabled = false,
               const std::string& crop_mode = "auto",
               const std::string& isp_path = "auto");
+    bool init(int target_width, int target_height, const std::string& format, bool hdr_enabled,
+              const std::string& crop_mode, const std::string& isp_path, const std::string& sensor_mode,
+              CameraIspRoi isp_roi = std::nullopt, CameraSubSize sub_size = std::nullopt);
+    bool init(int target_width, int target_height, const std::string& format, bool hdr_enabled,
+              const std::string& crop_mode, const std::string& isp_path, const std::string& sensor_mode,
+              CameraIspRoi isp_roi, CameraSubSize sub_size, CameraSensorOrigin sensor_origin);
+    std::array<int,2> get_sensor_origin() const;
     ImageBuffer snapshot();
+    ImageBuffer snapshot_latest();
+    CameraCaptureInfo capture_info() const;
     Camera& sub(int target_width = 640,
                 int target_height = 360,
                 const std::string& format = "auto",
                 const std::string& crop_mode = "auto",
-                const std::string& isp_path = "auto");
+                const std::string& isp_path = "auto",
+                CameraIspRoi isp_roi = std::nullopt);
     std::pair<ImageBuffer, ImageBuffer> snapshots();
+    std::pair<ImageBuffer, ImageBuffer> snapshots_sync(bool latest = false, int max_drop = 8);
+    CameraCaptureInfo sub_capture_info() const;
     std::unique_ptr<Camera> open_stream(int target_width = 640,
                                         int target_height = 360,
                                         const std::string& format = "auto",
                                         const std::string& crop_mode = "auto",
-                                        const std::string& isp_path = "auto");
+                                        const std::string& isp_path = "auto",
+                                        CameraIspRoi isp_roi = std::nullopt);
     bool has_sub() const;
     void close_sub();
     void skip_frames(int num_frames);
@@ -106,8 +180,11 @@ public:
     std::string get_exposure_mode();
     float get_exposure_time();
     int get_exposure_gain();
+    CameraExposureInfo get_exposure_info() const;
 
 private:
+    ImageBuffer snapshot_impl(bool latest);
+    ImageBuffer finish_snapshot(ImageBuffer raw_yuv_frame);
     std::unique_ptr<CameraImpl> m_impl;
 };
 

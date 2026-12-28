@@ -12,7 +12,7 @@ class NNEngine {
 public:
     virtual ~NNEngine() = default;
 
-    virtual nn_error_e LoadModelFile(const char* model_file) = 0;
+    virtual nn_error_e LoadModelFile(const char* model_file, bool clear_scratch = false) = 0;
     virtual const std::vector<tensor_attr_s>& GetInputShapes() = 0;
     virtual const std::vector<tensor_attr_s>& GetOutputShapes() = 0;
     virtual nn_error_e Run(std::vector<tensor_data_s>& inputs,

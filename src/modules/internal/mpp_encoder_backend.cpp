@@ -6,6 +6,8 @@
 #include "visiong/core/ImageBuffer.h"
 #include "core/internal/logger.h"
 #include "core/internal/rga_utils.h"
+#include "core/internal/pixel_layout.h"
+#include "visiong/common/pixel_format.h"
 #include "modules/internal/mpp_utils.h"
 
 #define MODULE_TAG "visiong_mpp_backend"
@@ -175,26 +177,6 @@ size_t mpp_buffer_size_for_format(int hor_stride, int ver_stride, PIXEL_FORMAT_E
     return 0;
 }
 
-int stride_bytes_for_format(PIXEL_FORMAT_E format, int stride_pixels) {
-    if (is_yuv420_format(format)) {
-        return stride_pixels;
-    }
-    if (is_packed_rgb_format(format)) {
-        return stride_pixels * (get_bpp_for_format(format) / 8);
-    }
-    return 0;
-}
-
-size_t row_bytes_for_format(PIXEL_FORMAT_E format, int width_pixels) {
-    if (is_yuv420_format(format)) {
-        return static_cast<size_t>(width_pixels);
-    }
-    if (is_packed_rgb_format(format)) {
-        return static_cast<size_t>(width_pixels) * static_cast<size_t>(get_bpp_for_format(format) / 8);
-    }
-    return 0;
-}
-
 int estimate_bitrate_bps(int width, int height, int fps, int quality) {
     struct Tier {
         int pixels;
@@ -241,7 +223,10 @@ int estimate_bitrate_bps(int width, int height, int fps, int quality) {
 
 bool is_mpp_supported_config(const MppConfig& config) {
     const auto codec = static_cast<MppCodec>(config.codec);
-    return config.width > 0 && config.height > 0 && is_supported_input_format(codec, config.format);
+    if (config.width <= 0 || config.height <= 0 || config.width > 8192 || config.height > 8192)
+        return false;
+    if (is_yuv420_format(config.format) && ((config.width | config.height) & 1)) return false;
+    return is_supported_input_format(codec, config.format);
 }
 
 MppEncoderBackend::~MppEncoderBackend() {
@@ -328,7 +313,6 @@ bool MppEncoderBackend::initMpp(const MppConfig& config) {
     MppCtx ctx = nullptr;
     MppApi* mpi = nullptr;
     MppEncCfg cfg = nullptr;
-    MppBuffer input = nullptr;
     void* lib = dlopen("librockchip_mpp.so", RTLD_LOCAL | RTLD_NOW);
     if (!lib) lib = dlopen("librockchip_mpp.so.1", RTLD_LOCAL | RTLD_NOW);
     if (!lib) lib = dlopen("librockchip_mpp.so.0", RTLD_LOCAL | RTLD_NOW);
@@ -447,287 +431,199 @@ bool MppEncoderBackend::initMpp(const MppConfig& config) {
         }
     }
 
-    const size_t input_size = mpp_buffer_size_for_format(hor_stride_, ver_stride_, config.format);
-    if (mpp_buffer_get(nullptr, &input, input_size) != MPP_OK) {
-        mpp_enc_cfg_deinit(cfg);
-        mpi->reset(ctx);
-        mpp_destroy(ctx);
-        ::close(valloc_fd);
-        dlclose(lib);
-        return false;
-    }
-
     ctx_ = ctx;
     mpi_ = mpi;
     cfg_ = cfg;
-    input_buf_ = input;
+    const char* dma = std::getenv("VISIONG_MPP_DMA");
+    import_enabled_ = !dma || std::strcmp(dma, "0") != 0;
     mpp_lib_ = lib;
     set_jpege_chan_id_ = set_jpege_chan_id;
     valloc_fd_ = valloc_fd;
     return true;
 }
 
-bool MppEncoderBackend::encodeImage(const ImageBuffer& img, MppEncodedPacket& out_packet) {
-    out_packet = MppEncodedPacket();
-    if (!configured_ || !img.is_valid() ||
-        !is_supported_input_format(static_cast<MppCodec>(config_.codec), img.format)) {
-        return false;
-    }
+struct MppEncoderBackend::Source {
+    int fd;
+    const void* ptr;
+    size_t capacity;
+    int width, height, stride, virtual_height;
+    PIXEL_FORMAT_E format;
+    MB_BLK mb;
+};
 
-    const int fd = img.is_zero_copy() ? img.get_dma_fd() : -1;
-    if (fd >= 0) {
-        visiong::bufstate::prepare_device_read(img, visiong::bufstate::BufferOwner::MPP);
-    } else {
-        visiong::bufstate::prepare_cpu_read(img);
-    }
-
-    const void* src = img.get_data();
-    if (!src && fd < 0) {
-        return false;
-    }
-
-    return encodeMppBuffer(const_cast<void*>(src),
-                           img.width,
-                           img.height,
-                           img.w_stride > 0 ? img.w_stride : img.width,
-                           img.format,
-                           out_packet);
+bool MppEncoderBackend::encodeImage(const ImageBuffer& img, MppEncodedPacket& out,
+                                    const MppJpegSink* sink) {
+    if (!img.is_valid()) return false;
+    return encodeSource({img.is_zero_copy() ? img.get_dma_fd() : -1, img.get_data(), img.get_size(),
+                         img.width, img.height, img.w_stride, img.h_stride, img.format, MB_INVALID_HANDLE},
+                        out, sink);
 }
 
-bool MppEncoderBackend::encodeFrameInfo(const VIDEO_FRAME_INFO_S& frame, MppEncodedPacket& out_packet) {
-    out_packet = MppEncodedPacket();
-    if (!configured_) {
-        return false;
-    }
-
-    const VIDEO_FRAME_S& video = frame.stVFrame;
-    if (video.pMbBlk == MB_INVALID_HANDLE ||
-        !is_supported_input_format(static_cast<MppCodec>(config_.codec), video.enPixelFormat)) {
-        return false;
-    }
-
-    const int fd = RK_MPI_MB_Handle2Fd(video.pMbBlk);
-    void* ptr = RK_MPI_MB_Handle2VirAddr(video.pMbBlk);
-    if (fd >= 0) {
-        visiong::bufstate::prepare_mb_device_read(video.pMbBlk, fd, visiong::bufstate::BufferOwner::MPP);
-    } else if (ptr) {
-        visiong::bufstate::prepare_mb_cpu_read(video.pMbBlk, fd);
-    }
-
-    return encodeMppBuffer(ptr,
-                           static_cast<int>(video.u32Width),
-                           static_cast<int>(video.u32Height),
-                           video.u32VirWidth ? static_cast<int>(video.u32VirWidth) : static_cast<int>(video.u32Width),
-                           video.enPixelFormat,
-                           out_packet);
+bool MppEncoderBackend::encodeFrameInfo(const VIDEO_FRAME_INFO_S& frame, MppEncodedPacket& out) {
+    const auto& v = frame.stVFrame;
+    if (v.pMbBlk == MB_INVALID_HANDLE) return false;
+    const auto size = RK_MPI_MB_GetSize(v.pMbBlk);
+    if (size > SIZE_MAX) return false;
+    return encodeSource({RK_MPI_MB_Handle2Fd(v.pMbBlk), RK_MPI_MB_Handle2VirAddr(v.pMbBlk),
+                         static_cast<size_t>(size), int(v.u32Width), int(v.u32Height),
+                         int(v.u32VirWidth ? v.u32VirWidth : v.u32Width),
+                         int(v.u32VirHeight ? v.u32VirHeight : v.u32Height), v.enPixelFormat, v.pMbBlk},
+                        out, nullptr);
 }
 
-bool MppEncoderBackend::encodeMppBuffer(void* src_ptr,
-                                        int src_width,
-                                        int src_height,
-                                        int src_hor_stride,
-                                        PIXEL_FORMAT_E src_format,
-                                        MppEncodedPacket& out_packet) {
-    if (!configured_ || !is_supported_input_format(static_cast<MppCodec>(config_.codec), src_format)) {
-        return false;
-    }
-    if (src_width < config_.width || src_height < config_.height) {
-        return false;
-    }
+bool MppEncoderBackend::encodeSource(const Source& src, MppEncodedPacket& out, const MppJpegSink* sink) {
+    using namespace visiong::bufstate;
+    const bool gray = src.format == visiong::kGray8Format && config_.format == RK_FMT_YUV420SP;
+    if (!configured_ || src.width != config_.width || src.height != config_.height ||
+        (!gray && src.format != config_.format) ||
+        (sink && config_.codec != static_cast<int>(MppCodec::JPEG))) return false;
+    const int bits = gray ? 8 : get_bpp_for_format(src.format);
+    const PixelLayout from(src.width, src.height, bits, src.stride, src.virtual_height, src.capacity);
+    const auto view = make_dma_view(src.fd, const_cast<void*>(src.ptr), src.capacity);
+    bool submitted = false;
+    if (import_enabled_ && !gray && src.fd >= 0 && int(from.pitch) == hor_stride_ &&
+        src.virtual_height == ver_stride_) {
+        if (src.mb != MB_INVALID_HANDLE) prepare_mb_device_read(src.mb, src.fd, BufferOwner::MPP);
+        else prepare_device_read(view, BufferOwner::MPP);
 
-    const bool packed_format = is_packed_rgb_format(src_format);
-    const int src_stride_pixels = src_hor_stride > 0 ? src_hor_stride : (packed_format ? src_width : hor_stride_);
-    const int src_stride_bytes = stride_bytes_for_format(src_format, src_stride_pixels);
-
-    if (!src_ptr || !input_buf_) {
-        return false;
-    }
-
-    unsigned char* dst = static_cast<unsigned char*>(mpp_buffer_get_ptr(static_cast<MppBuffer>(input_buf_)));
-    if (!dst) {
-        return false;
-    }
-    if (packed_format) {
-        const size_t copy_row_bytes = row_bytes_for_format(src_format, src_width);
-        const size_t src_row_bytes = static_cast<size_t>(src_stride_bytes);
-        const size_t dst_row_bytes = static_cast<size_t>(hor_stride_);
-        const unsigned char* src_bytes = static_cast<const unsigned char*>(src_ptr);
-        for (int y = 0; y < src_height; ++y) {
-            unsigned char* dst_row = dst + static_cast<size_t>(y) * dst_row_bytes;
-            const unsigned char* src_row = src_bytes + static_cast<size_t>(y) * src_row_bytes;
-            std::memcpy(dst_row, src_row, copy_row_bytes);
-            if (dst_row_bytes > copy_row_bytes) {
-                std::memset(dst_row + copy_row_bytes, 0, dst_row_bytes - copy_row_bytes);
+        // The RV1106 MPP implementation takes ownership of the supplied fd.
+        // Never lend it the camera queue's original descriptor or CPU mapping.
+        const int owned = fcntl(src.fd, F_DUPFD_CLOEXEC, 3);
+        if (owned >= 0) {
+            MppBufferInfo descriptor{};
+            descriptor.type = MPP_BUFFER_TYPE_EXT_DMA;
+            descriptor.fd = owned;
+            descriptor.size = src.capacity;
+            descriptor.index = -1;
+            MppBuffer borrowed = nullptr;
+            const MPP_RET result = mpp_buffer_import(&borrowed, &descriptor);
+            if (!borrowed || mpp_buffer_get_fd(borrowed) != owned) ::close(owned);
+            struct Release {
+                MppBuffer buffer;
+                ~Release() { if (buffer) mpp_buffer_put(buffer); }
+            } release{borrowed};
+            if (result == MPP_OK && borrowed) {
+                const bool ok = encodeCurrentFrame(borrowed, true, submitted, out, sink);
+                if (submitted) return ok; // Never retry after the device accepted the frame.
             }
+            import_enabled_ = false;
         }
-    } else {
-        copyYuv420SpToStride(dst,
-                             static_cast<const unsigned char*>(src_ptr),
-                             config_.width,
-                             config_.height,
-                             src_stride_pixels,
-                             hor_stride_,
-                             ver_stride_);
     }
 
-    return encodeCurrentFrame(static_cast<MppBuffer>(input_buf_),
-                              hor_stride_,
-                              ver_stride_,
-                              src_format,
-                              false,
-                              out_packet);
+    // Delay the staging allocation until a CPU, padded or grayscale frame needs it.
+    if (!src.ptr) return false;
+    const size_t size = mpp_buffer_size_for_format(hor_stride_, ver_stride_, config_.format);
+    if (!input_buf_) {
+        MppBuffer input = nullptr;
+        if (mpp_buffer_get(nullptr, &input, size) != MPP_OK || !input) return false;
+        input_buf_ = input;
+    }
+    auto* dst = static_cast<unsigned char*>(mpp_buffer_get_ptr(static_cast<MppBuffer>(input_buf_)));
+    if (!dst) return false;
+    if (src.mb != MB_INVALID_HANDLE) prepare_mb_cpu_read(src.mb, src.fd);
+    else prepare_cpu_read(view);
+    const int pixels = bits == 12 ? hor_stride_ : hor_stride_ / (bits / 8);
+    const PixelLayout to(src.width, src.height, bits, pixels, ver_stride_, size);
+    // The valloc mapping can be refreshed on each submission. On RV1106 a
+    // one-time neutral UV fill corrupted the second and subsequent gray JPEGs.
+    if (gray) {
+        const size_t uv = size_t(hor_stride_) * ver_stride_;
+        std::memset(dst + uv, 128, uv / 2);
+    }
+    copy_pixels(dst, to, src.ptr, from);
+    return encodeCurrentFrame(input_buf_, false, submitted, out, sink);
 }
 
-bool MppEncoderBackend::encodeCurrentFrame(void* input_buf_ptr,
-                                           int frame_hor_stride,
-                                           int frame_ver_stride,
-                                           PIXEL_FORMAT_E src_format,
-                                           bool imported_input,
-                                           MppEncodedPacket& out_packet) {
-    out_packet = MppEncodedPacket();
-    if (!configured_ || !ctx_ || !mpi_) {
-        return false;
-    }
-
+bool MppEncoderBackend::encodeCurrentFrame(void* input_buf_ptr, bool imported, bool& submitted,
+                                           MppEncodedPacket& out_packet, const MppJpegSink* sink) {
+    if (!configured_ || !ctx_ || !mpi_ || !input_buf_ptr) return false;
     MppBuffer input_buf = static_cast<MppBuffer>(input_buf_ptr);
-    if (!input_buf) {
-        return false;
-    }
-
     MppFrame frame = nullptr;
     MPP_RET ret = mpp_frame_init(&frame);
-    if (ret != MPP_OK || !frame) {
-        if (imported_input) {
-            mpp_buffer_put(input_buf);
-        }
-        return false;
-    }
-
+    if (ret != MPP_OK || !frame) return false;
     mpp_frame_set_width(frame, static_cast<RK_U32>(config_.width));
     mpp_frame_set_height(frame, static_cast<RK_U32>(config_.height));
-    mpp_frame_set_hor_stride(frame, static_cast<RK_U32>(frame_hor_stride));
-    mpp_frame_set_ver_stride(frame, static_cast<RK_U32>(frame_ver_stride));
-    mpp_frame_set_fmt(frame, to_mpp_format(src_format));
+    mpp_frame_set_hor_stride(frame, static_cast<RK_U32>(hor_stride_));
+    mpp_frame_set_ver_stride(frame, static_cast<RK_U32>(ver_stride_));
+    mpp_frame_set_fmt(frame, to_mpp_format(config_.format));
     mpp_frame_set_pts(frame, 0);
     mpp_frame_set_eos(frame, static_cast<MppCodec>(config_.codec) == MppCodec::JPEG ? 1 : 0);
     mpp_frame_set_buffer(frame, input_buf);
-
     if (static_cast<MppCodec>(config_.codec) == MppCodec::JPEG && set_jpege_chan_id_) {
         reinterpret_cast<PFN_mpp_frame_set_jpege_chan_id>(set_jpege_chan_id_)(frame, -1);
     }
 
-    MppApiExt* mpi = static_cast<MppApiExt*>(mpi_);
-    ret = mpi->encode_put_frame(static_cast<MppCtx>(ctx_), frame);
+    auto* mpi = static_cast<MppApiExt*>(mpi_);
+    auto ctx = static_cast<MppCtx>(ctx_);
+    ret = mpi->encode_put_frame(ctx, frame);
     mpp_frame_deinit(&frame);
     if (ret != MPP_OK) {
         logFailureOnce("encode_put_frame", ret);
-        if (imported_input) {
-            mpp_buffer_put(input_buf);
-        }
         return false;
     }
-
-    MppPacketExt encoded_packet;
-    std::memset(&encoded_packet, 0, sizeof(encoded_packet));
-    MppPacket output_packet = reinterpret_cast<MppPacket>(&encoded_packet);
+    submitted = true;
+    MppPacketExt encoded{};
+    MppPacket output = nullptr;
     constexpr int kPacketRetries = 40;
-    ret = MPP_OK;
     for (int tries = 0; tries < kPacketRetries; ++tries) {
-        std::memset(&encoded_packet, 0, sizeof(encoded_packet));
-        output_packet = reinterpret_cast<MppPacket>(&encoded_packet);
-        ret = mpi->encode_get_packet(static_cast<MppCtx>(ctx_), &output_packet);
-        if (ret != MPP_OK) {
-            break;
-        }
-        if (output_packet && encoded_packet.len > 0) {
-            break;
-        }
+        encoded = {};
+        output = reinterpret_cast<MppPacket>(&encoded);
+        ret = mpi->encode_get_packet(ctx, &output);
+        if (ret != MPP_OK || (output && encoded.len)) break;
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
-    if (ret != MPP_OK || !output_packet || encoded_packet.len == 0) {
+    if (ret != MPP_OK || !output || !encoded.len) {
         logFailureOnce("encode_get_packet", ret);
-        if (imported_input) {
-            mpp_buffer_put(input_buf);
-        }
+        // Drain the device before giving the slot back to the camera. Never
+        // deliver a previous submission as the next image after a timeout.
+        mpi->reset(ctx);
+        configured_ = false;
         return false;
     }
 
-    VallocMb mb;
-    std::memset(&mb, 0, sizeof(mb));
+    struct ReleaseOutput {
+        MppApiExt* mpi;
+        MppCtx ctx;
+        MppPacket* output;
+        int fd = -1;
+        void* addr = MAP_FAILED;
+        size_t length = 0;
+        ~ReleaseOutput() {
+            if (addr != MAP_FAILED) munmap(addr, length);
+            if (fd >= 0) ::close(fd);
+            if (mpi->encode_release_packet) mpi->encode_release_packet(ctx, output);
+        }
+    } owner{mpi, ctx, &output};
+    if (encoded.len > encoded.buf_size) return false;
+    VallocMb mb{};
     mb.struct_size = sizeof(mb);
-    mb.mpi_buf_id = static_cast<int>(encoded_packet.u64priv_data);
+    mb.mpi_buf_id = static_cast<int>(encoded.u64priv_data);
+    mb.dma_buf_fd = -1;
     if (::ioctl(valloc_fd_, kVallocIoctlMbGetFd, &mb) != 0 || mb.dma_buf_fd < 0) {
         logFailureOnce("valloc_mb_get_fd", MPP_NOK);
-        if (mpi->encode_release_packet) {
-            mpi->encode_release_packet(static_cast<MppCtx>(ctx_), &output_packet);
-        }
-        if (imported_input) {
-            mpp_buffer_put(input_buf);
-        }
         return false;
     }
-
-    void* mapped = mmap(nullptr, encoded_packet.buf_size, PROT_READ, MAP_SHARED, mb.dma_buf_fd, 0);
-    if (mapped == MAP_FAILED) {
+    owner.fd = mb.dma_buf_fd;
+    owner.length = encoded.buf_size;
+    owner.addr = mmap(nullptr, owner.length, PROT_READ, MAP_SHARED, owner.fd, 0);
+    if (owner.addr == MAP_FAILED) {
         logFailureOnce("mmap_packet", MPP_NOK);
-        ::close(mb.dma_buf_fd);
-        if (mpi->encode_release_packet) {
-            mpi->encode_release_packet(static_cast<MppCtx>(ctx_), &output_packet);
-        }
-        if (imported_input) {
-            mpp_buffer_put(input_buf);
-        }
         return false;
     }
+    const auto* data = static_cast<const unsigned char*>(owner.addr);
+    const size_t start = encoded.offset % owner.length;
+    const size_t first = std::min<size_t>(encoded.len, owner.length - start);
+    if (sink) return (*sink)({data + start, first, data, encoded.len - first, imported});
 
-    const size_t packet_len = static_cast<size_t>(encoded_packet.len);
-    const size_t packet_offset = static_cast<size_t>(encoded_packet.offset);
-    const size_t packet_buf_size = static_cast<size_t>(encoded_packet.buf_size);
-    if (packet_buf_size > 0 && packet_len > 0 && packet_len <= packet_buf_size) {
-        const size_t offset_norm = packet_offset % packet_buf_size;
-        const size_t first_len = std::min(packet_len, packet_buf_size - offset_norm);
-        const auto* packet_bytes = static_cast<const unsigned char*>(mapped);
-        out_packet.data.insert(out_packet.data.end(),
-                               packet_bytes + offset_norm,
-                               packet_bytes + offset_norm + first_len);
-        if (first_len < packet_len) {
-            out_packet.data.insert(out_packet.data.end(),
-                                   packet_bytes,
-                                   packet_bytes + (packet_len - first_len));
-        }
-        out_packet.pack_count = 1;
-        out_packet.pack_capacity = 1;
-        out_packet.packs_appended = 1;
-    }
-    munmap(mapped, encoded_packet.buf_size);
-    ::close(mb.dma_buf_fd);
-
-    if (out_packet.data.empty()) {
-        VISIONG_LOG_WARN("MppEncoderManager",
-                         "MPP packet produced empty output for codec="
-                             << static_cast<int>(config_.codec)
-                             << " len=" << static_cast<unsigned long long>(encoded_packet.len)
-                             << " offset=" << static_cast<unsigned long long>(encoded_packet.offset)
-                             << " buf_size=" << static_cast<unsigned long long>(encoded_packet.buf_size)
-                             << " data_num=" << static_cast<unsigned long long>(encoded_packet.data_num));
-    }
-
-    if (mpi->encode_release_packet) {
-        mpi->encode_release_packet(static_cast<MppCtx>(ctx_), &output_packet);
-    }
-    if (imported_input) {
-        mpp_buffer_put(input_buf);
-    }
-
-    if (!out_packet.data.empty()) {
-        bool keyframe = false;
-        extract_codec_data_from_annexb(out_packet.data,
-                                       static_cast<MppCodec>(config_.codec),
-                                       out_packet.codec_data,
-                                       keyframe);
-        out_packet.is_keyframe = out_packet.is_keyframe || keyframe;
-    }
-    return !out_packet.data.empty();
+    out_packet.data.reserve(encoded.len);
+    out_packet.data.insert(out_packet.data.end(), data + start, data + start + first);
+    if (encoded.len > first) out_packet.data.insert(out_packet.data.end(), data, data + (encoded.len - first));
+    out_packet.pack_count = out_packet.pack_capacity = out_packet.packs_appended = 1;
+    bool keyframe = false;
+    extract_codec_data_from_annexb(out_packet.data, static_cast<MppCodec>(config_.codec),
+                                   out_packet.codec_data, keyframe);
+    out_packet.is_keyframe = keyframe;
+    return true;
 }
 
 bool MppEncoderBackend::requestIDR() {
@@ -735,38 +631,6 @@ bool MppEncoderBackend::requestIDR() {
         return false;
     }
     return static_cast<MppApi*>(mpi_)->control(static_cast<MppCtx>(ctx_), MPP_ENC_SET_IDR_FRAME, nullptr) == MPP_OK;
-}
-
-void MppEncoderBackend::copyYuv420SpToStride(unsigned char* dst,
-                                             const unsigned char* src,
-                                             int width,
-                                             int height,
-                                             int src_stride,
-                                             int dst_stride,
-                                             int dst_height) const {
-    const int src_y_stride = src_stride > 0 ? src_stride : width;
-    const size_t dst_y_size = static_cast<size_t>(dst_stride) * dst_height;
-    for (int y = 0; y < height; ++y) {
-        std::memcpy(dst + static_cast<size_t>(y) * dst_stride,
-                    src + static_cast<size_t>(y) * src_y_stride,
-                    static_cast<size_t>(width));
-        if (dst_stride > width) {
-            std::memset(dst + static_cast<size_t>(y) * dst_stride + width, 0,
-                        static_cast<size_t>(dst_stride - width));
-        }
-    }
-
-    unsigned char* dst_uv = dst + dst_y_size;
-    const unsigned char* src_uv = src + static_cast<size_t>(src_y_stride) * height;
-    for (int y = 0; y < height / 2; ++y) {
-        std::memcpy(dst_uv + static_cast<size_t>(y) * dst_stride,
-                    src_uv + static_cast<size_t>(y) * src_y_stride,
-                    static_cast<size_t>(width));
-        if (dst_stride > width) {
-            std::memset(dst_uv + static_cast<size_t>(y) * dst_stride + width, 128,
-                        static_cast<size_t>(dst_stride - width));
-        }
-    }
 }
 
 void MppEncoderBackend::logFailureOnce(const char* stage, int ret) {

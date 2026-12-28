@@ -1,3 +1,4 @@
+// VisionG maintains the documentation in this copy of the OpenCV header.
 // This file is part of OpenCV project.
 // It is subject to the license terms in the LICENSE file found in the top-level directory
 // of this distribution and at http://opencv.org/license.html
@@ -642,7 +643,6 @@ OPENCV_HAL_IMPL_LASX_UNPACK(v_float64x4, d)
 
 
 // shuffle
-// todo: emulate 64bit
 #define OPENCV_HAL_IMPL_LASX_SHUFFLE(_Tpvec, intrin)  \
     template<int m>                                  \
     inline _Tpvec v256_shuffle(const _Tpvec& a)      \
@@ -707,7 +707,6 @@ inline _Tpvec v256_alignr_64(const _Tpvec& a, const _Tpvec& b)
 { return _Tpvec(_v256_alignr_b(a.val, b.val, 8)); }
 inline v_float64x4 v256_alignr_64(const v_float64x4& a, const v_float64x4& b)
 { return v_float64x4(__lasx_xvshuf4i_d(b.val, a.val, 0x9)); } // b.d1 a.d0 b.d3 a.d2
-// todo: emulate float32
 
 template<typename _Tpvec>
 inline _Tpvec v256_swap_halves(const _Tpvec& a)

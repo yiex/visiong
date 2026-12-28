@@ -1,3 +1,4 @@
+// VisionG maintains the documentation in this copy of the OpenCV header.
 /*M///////////////////////////////////////////////////////////////////////////////////////
 //
 //  IMPORTANT: READ BEFORE DOWNLOADING, COPYING, INSTALLING OR USING.
@@ -325,7 +326,6 @@ public:
     struct Impl;
     inline Impl* getImpl() const { return (Impl*)p; }
     inline bool empty() const { return !p; }
-// TODO OpenCV 5.0
 //protected:
     Impl* p;
 };
@@ -388,7 +388,6 @@ CV_EXPORTS void convertFromBuffer(void* cl_mem_buffer, size_t step, int rows, in
 */
 CV_EXPORTS void convertFromImage(void* cl_mem_image, UMat& dst);
 
-// TODO Move to internal header
 /// @deprecated
 void initializeContextFromHandle(Context& ctx, void* platform, void* context, void* device);
 
@@ -586,7 +585,6 @@ protected:
     Impl* p;
 public:
 #ifndef OPENCV_REMOVE_DEPRECATED_API
-    // TODO Remove this
     CV_DEPRECATED bool read(const String& buf, const String& buildflags); // removed, use ProgramSource instead
     CV_DEPRECATED bool write(String& buf) const; // removed, use getBinary() method instead (RAW OpenCL binary)
     CV_DEPRECATED const ProgramSource& source() const; // implementation removed

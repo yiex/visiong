@@ -2,12 +2,16 @@
 #ifndef VISIONG_MODULES_INTERNAL_GUI_NUKLEAR_CONFIG_H
 #define VISIONG_MODULES_INTERNAL_GUI_NUKLEAR_CONFIG_H
 
-#define NK_BUTTON_TRIGGER_ON_RELEASE
+// Keep the drawing and font primitives private so the linker discards
+// all unused third-party widgets and window management.
+#if defined(__GNUC__)
+#define NK_API extern __attribute__((visibility("hidden")))
+#endif
+#define NK_ZERO_COMMAND_MEMORY
 #define NK_INCLUDE_FIXED_TYPES
 #define NK_INCLUDE_STANDARD_IO
 #define NK_INCLUDE_DEFAULT_ALLOCATOR
 #define NK_INCLUDE_FONT_BAKING
-#define NK_INCLUDE_DEFAULT_FONT
 
 #ifdef VISIONG_NUKLEAR_IMPLEMENTATION
 #define NK_IMPLEMENTATION

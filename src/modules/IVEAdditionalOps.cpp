@@ -154,6 +154,17 @@ bool cast_negative_half(int value, uint32_t scale) {
     return value < 0 && ((static_cast<uint64_t>(-value) * scale) & 0xffffffu) == 0x800000u;
 }
 
+auto run_ncc(IVE_IMAGE_S& gray1, IVE_IMAGE_S& gray2, IVE_MEM_INFO_S* aux) {
+    IVE_NCC_DST_MEM_S result{};
+    copy_mmz_bytes(*aux, &result, sizeof(result), true);
+    IVE_HANDLE handle{};
+    if (RK_MPI_IVE_NCC(&handle, &gray1, &gray2, aux, RK_TRUE) != RK_SUCCESS) {
+        throw std::runtime_error("RK_MPI_IVE_NCC failed.");
+    }
+    copy_mmz_bytes(*aux, &result, sizeof(result), false);
+    return std::make_tuple(result.u64Numerator, result.u64QuadSum1, result.u64QuadSum2);
+}
+
 }  // namespace
 
 ImageBuffer IVE::threshold_u8(const ImageBuffer& src, int low_thresh, int high_thresh,
@@ -191,7 +202,7 @@ ImageBuffer IVE::threshold_u8(const ImageBuffer& src, int low_thresh, int high_t
 
     std::lock_guard<std::mutex> lock(m_mutex);
     ensure_buffers(src.width, src.height);
-    copy_to_ive_buffer(src, m_img_u8c1_in1.get());
+    auto gray1 = gray_input(src);
     IVE_THRESH_U8_CTRL_S control{};
     control.enMode = mode;
     control.u8LowThr = static_cast<RK_U8>(low_thresh);
@@ -199,11 +210,12 @@ ImageBuffer IVE::threshold_u8(const ImageBuffer& src, int low_thresh, int high_t
     control.u8MinVal = static_cast<RK_U8>(min_val);
     control.u8MidVal = static_cast<RK_U8>(mid_val);
     control.u8MaxVal = static_cast<RK_U8>(max_val);
+    auto gray_out = gray_output();
     IVE_HANDLE handle{};
-    if (RK_MPI_IVE_Thresh(&handle, m_img_u8c1_in1.get(), m_img_u8c1_out1.get(), &control, RK_TRUE) != RK_SUCCESS) {
+    if (RK_MPI_IVE_Thresh(&handle, &gray1, &gray_out.image, &control, RK_TRUE) != RK_SUCCESS) {
         throw std::runtime_error("RK_MPI_IVE_Thresh failed.");
     }
-    return copy_from_ive_buffer(m_img_u8c1_out1.get(), src.width, src.height);
+    return finish_gray(gray_out);
 }
 
 ImageBuffer IVE::threshold_s16(const ImageBuffer& src, int low_thresh, int high_thresh,
@@ -225,7 +237,7 @@ ImageBuffer IVE::threshold_s16(const ImageBuffer& src, int low_thresh, int high_
                            signed_output ? -128 : 0, signed_output ? 127 : 255, true);
     std::lock_guard<std::mutex> lock(m_mutex);
     ensure_buffers(src.width, src.height);
-    copy_to_ive_buffer(src, m_img_s16c1_out1.get());
+    copy_to_ive_buffer(src, scratch(Slot::S16A));
     IVE_THRESH_S16_CTRL_S control{};
     control.enMode = mode;
     control.s16LowThr = static_cast<RK_S16>(low_thresh);
@@ -241,10 +253,10 @@ ImageBuffer IVE::threshold_s16(const ImageBuffer& src, int low_thresh, int high_
         control.un8MidVal.u8Val = static_cast<RK_U8>(mid_val);
         control.un8MaxVal.u8Val = static_cast<RK_U8>(max_val);
     }
-    IVE_IMAGE_S output = *m_img_u8c1_out1;
+    IVE_IMAGE_S output = *scratch(Slot::Out1);
     output.enType = signed_output ? IVE_IMAGE_TYPE_S8C1 : IVE_IMAGE_TYPE_U8C1;
     IVE_HANDLE handle{};
-    if (RK_MPI_IVE_Thresh_S16(&handle, m_img_s16c1_out1.get(), &output, &control, RK_TRUE) != RK_SUCCESS) {
+    if (RK_MPI_IVE_Thresh_S16(&handle, scratch(Slot::S16A), &output, &control, RK_TRUE) != RK_SUCCESS) {
         throw std::runtime_error("RK_MPI_IVE_Thresh_S16 failed.");
     }
     return signed_output ? copy_threshold_s8(output) : copy_from_ive_buffer(&output, src.width, src.height);
@@ -263,7 +275,7 @@ ImageBuffer IVE::threshold_u16(const ImageBuffer& src, int low_thresh, int high_
     check_threshold_values(low_thresh, high_thresh, 0, 65535, min_val, mid_val, max_val, 0, 255, true);
     std::lock_guard<std::mutex> lock(m_mutex);
     ensure_buffers(src.width, src.height);
-    copy_to_ive_buffer(src, m_img_u16c1_in1.get());
+    copy_to_ive_buffer(src, scratch(Slot::U16));
     IVE_THRESH_U16_CTRL_S control{};
     control.enMode = mode;
     control.u16LowThr = static_cast<RK_U16>(low_thresh);
@@ -271,11 +283,12 @@ ImageBuffer IVE::threshold_u16(const ImageBuffer& src, int low_thresh, int high_
     control.u8MinVal = static_cast<RK_U8>(min_val);
     control.u8MidVal = static_cast<RK_U8>(mid_val);
     control.u8MaxVal = static_cast<RK_U8>(max_val);
+    auto gray_out = gray_output();
     IVE_HANDLE handle{};
-    if (RK_MPI_IVE_Thresh_U16(&handle, m_img_u16c1_in1.get(), m_img_u8c1_out1.get(), &control, RK_TRUE) != RK_SUCCESS) {
+    if (RK_MPI_IVE_Thresh_U16(&handle, scratch(Slot::U16), &gray_out.image, &control, RK_TRUE) != RK_SUCCESS) {
         throw std::runtime_error("RK_MPI_IVE_Thresh_U16 failed.");
     }
-    return copy_from_ive_buffer(m_img_u8c1_out1.get(), src.width, src.height);
+    return finish_gray(gray_out);
 }
 
 ImageBuffer IVE::dma_transfer(const ImageBuffer& src, IVE_DMA_MODE_E mode, uint64_t value,
@@ -342,8 +355,8 @@ ImageBuffer IVE::dma_transfer(const ImageBuffer& src, IVE_DMA_MODE_E mode, uint6
     }
     if (!fill) {
         ensure_buffers(src.width, src.height);
-        copy_to_ive_buffer(src, m_img_u8c1_in1.get());
-        source = dma_data(*m_img_u8c1_in1);
+        auto gray1 = gray_input(src);
+        source = dma_data(gray1);
     }
 
     // SET modes fill the first DATA operand; the second operand is unused. The source ImageBuffer stays intact.
@@ -362,14 +375,14 @@ ImageBuffer IVE::filter_ex(const ImageBuffer& src, const std::vector<int8_t>& ma
     const RK_U8 output_mode = filter_output_mode(out_format);
     std::lock_guard<std::mutex> lock(m_mutex);
     ensure_buffers(src.width, src.height);
-    copy_to_ive_buffer(src, m_img_u8c1_in1.get());
+    auto gray1 = gray_input(src);
     DmaImage output(src.width, src.height, out_format);
     IVE_FILTER_CTRL_S control{};
     control.u8Norm = static_cast<RK_U8>(norm);
     control.u8OutMode = output_mode;
     std::copy(mask.begin(), mask.end(), control.as8Mask);
     IVE_HANDLE handle{};
-    if (RK_MPI_IVE_Filter(&handle, m_img_u8c1_in1.get(), &output.image, &control, RK_TRUE) != RK_SUCCESS) {
+    if (RK_MPI_IVE_Filter(&handle, &gray1, &output.image, &control, RK_TRUE) != RK_SUCCESS) {
         throw std::runtime_error("RK_MPI_IVE_Filter failed.");
     }
     return out_format == IVE_IMAGE_TYPE_S8C1 ? copy_threshold_s8(output.image) :
@@ -386,7 +399,7 @@ std::tuple<ImageBuffer, ImageBuffer> IVE::sobel_ex(
     }
     std::lock_guard<std::mutex> lock(m_mutex);
     ensure_buffers(src.width, src.height);
-    copy_to_ive_buffer(src, m_img_u8c1_in1.get());
+    auto gray1 = gray_input(src);
     // This runtime requires both destination pointers even in a single-direction mode.
     // 此运行库在单方向模式下同样要求两个输出指针均有效。
     DmaImage horizontal(src.width, src.height, out_format);
@@ -397,7 +410,7 @@ std::tuple<ImageBuffer, ImageBuffer> IVE::sobel_ex(
     control.u8OutMode = output_mode;
     std::copy(mask.begin(), mask.end(), control.as8Mask);
     IVE_HANDLE handle{};
-    if (RK_MPI_IVE_Sobel(&handle, m_img_u8c1_in1.get(), &horizontal.image, &vertical.image, &control, RK_TRUE) != RK_SUCCESS) {
+    if (RK_MPI_IVE_Sobel(&handle, &gray1, &horizontal.image, &vertical.image, &control, RK_TRUE) != RK_SUCCESS) {
         throw std::runtime_error("RK_MPI_IVE_Sobel failed.");
     }
     auto read = [&](const IVE_IMAGE_S& image) {
@@ -432,9 +445,10 @@ ImageBuffer IVE::map_typed(const ImageBuffer& src, const std::vector<int>& lut, 
     }
     std::lock_guard<std::mutex> lock(m_mutex);
     ensure_buffers(src.width, src.height);
-    copy_to_ive_buffer(src, m_img_u8c1_in1.get());
-    if (m_mem_info->u32Size < bytes.size()) throw std::runtime_error("Map LUT workspace is too small.");
-    IVE_MEM_INFO_S table = *m_mem_info;
+    auto gray1 = gray_input(src);
+    auto* aux = workspace(bytes.size());
+    if (aux->u32Size < bytes.size()) throw std::runtime_error("Map LUT workspace is too small.");
+    IVE_MEM_INFO_S table = *aux;
     table.u32Size = static_cast<RK_U32>(bytes.size());
     copy_mmz_bytes(table, bytes.data(), bytes.size(), true);
     DmaImage output(src.width, src.height, type);
@@ -445,7 +459,7 @@ ImageBuffer IVE::map_typed(const ImageBuffer& src, const std::vector<int>& lut, 
     IVE_IMAGE_S hardware_output = output.image;
     if (mode == IVE_MAP_MODE_U16) hardware_output.enType = IVE_IMAGE_TYPE_S16C1;
     IVE_HANDLE handle{};
-    if (RK_MPI_IVE_Map(&handle, m_img_u8c1_in1.get(), &table, &hardware_output, &control, RK_TRUE) != RK_SUCCESS) {
+    if (RK_MPI_IVE_Map(&handle, &gray1, &table, &hardware_output, &control, RK_TRUE) != RK_SUCCESS) {
         throw std::runtime_error("RK_MPI_IVE_Map failed.");
     }
     return copy_from_ive_buffer(&output.image, src.width, src.height);
@@ -457,32 +471,46 @@ ImageBuffer IVE::add_weighted(const ImageBuffer& src1, const ImageBuffer& src2, 
     check_range(weight2, 0, 65535, "weight2");
     std::lock_guard<std::mutex> lock(m_mutex);
     ensure_buffers(src1.width, src1.height);
-    copy_to_ive_buffer(src1, m_img_u8c1_in1.get());
-    copy_to_ive_buffer(src2, m_img_u8c1_in2.get());
+    auto gray1 = gray_input(src1);
+    auto gray2 = gray_input(src2, Slot::In2);
     IVE_ADD_CTRL_S control{};
     control.u0q16X = static_cast<RK_U16>(weight1);
     control.u0q16Y = static_cast<RK_U16>(weight2);
+    auto gray_out = gray_output();
     IVE_HANDLE handle{};
-    if (RK_MPI_IVE_Add(&handle, m_img_u8c1_in1.get(), m_img_u8c1_in2.get(), m_img_u8c1_out1.get(), &control, RK_TRUE) != RK_SUCCESS) {
+    if (RK_MPI_IVE_Add(&handle, &gray1, &gray2, &gray_out.image, &control, RK_TRUE) != RK_SUCCESS) {
         throw std::runtime_error("RK_MPI_IVE_Add failed.");
     }
-    return copy_from_ive_buffer(m_img_u8c1_out1.get(), src1.width, src1.height);
+    return finish_gray(gray_out);
 }
 
 std::tuple<uint64_t, uint64_t, uint64_t> IVE::ncc_raw(const ImageBuffer& src1, const ImageBuffer& src2) {
     check_gray_pair(src1, src2, "NCC");
     std::lock_guard<std::mutex> lock(m_mutex);
     ensure_buffers(src1.width, src1.height);
-    copy_to_ive_buffer(src1, m_img_u8c1_in1.get());
-    copy_to_ive_buffer(src2, m_img_u8c1_in2.get());
-    IVE_NCC_DST_MEM_S result{};
-    copy_mmz_bytes(*m_mem_info, &result, sizeof(result), true);
-    IVE_HANDLE handle{};
-    if (RK_MPI_IVE_NCC(&handle, m_img_u8c1_in1.get(), m_img_u8c1_in2.get(), m_mem_info.get(), RK_TRUE) != RK_SUCCESS) {
-        throw std::runtime_error("RK_MPI_IVE_NCC failed.");
+    auto gray1 = gray_input(src1);
+    auto gray2 = gray_input(src2, Slot::In2);
+    return run_ncc(gray1, gray2, workspace(sizeof(IVE_NCC_DST_MEM_S)));
+}
+
+std::vector<double> IVE::ncc_many(const ImageBuffer& frame,
+        const std::vector<std::reference_wrapper<const ImageBuffer>>& templates) {
+    check_operator_input(frame, visiong::kGray8Format, 1, "NCC");
+    for (const auto& item : templates) check_gray_pair(frame, item.get(), "NCC");
+    std::vector<double> scores;
+    if (templates.empty()) return scores;
+    scores.reserve(templates.size());
+    std::lock_guard<std::mutex> lock(m_mutex);
+    ensure_buffers(frame.width, frame.height);
+    auto gray = gray_input(frame);
+    auto* aux = workspace(sizeof(IVE_NCC_DST_MEM_S));
+    for (const auto& item : templates) {
+        auto other = gray_input(item.get(), Slot::In2);
+        const auto [dot, aa, bb] = run_ncc(gray, other, aux);
+        const double denom = std::sqrt(double(aa)) * std::sqrt(double(bb));
+        scores.push_back(denom > 0.0 ? double(dot) / denom : 0.0);
     }
-    copy_mmz_bytes(*m_mem_info, &result, sizeof(result), false);
-    return std::make_tuple(result.u64Numerator, result.u64QuadSum1, result.u64QuadSum2);
+    return scores;
 }
 
 std::tuple<ImageBuffer, std::vector<uint32_t>> IVE::equalize_hist_ex(
@@ -507,20 +535,21 @@ std::tuple<ImageBuffer, std::vector<uint32_t>> IVE::equalize_hist_ex(
     }
     std::lock_guard<std::mutex> lock(m_mutex);
     ensure_buffers(src.width, src.height);
-    copy_to_ive_buffer(src, m_img_u8c1_in1.get());
+    auto gray1 = gray_input(src);
     IVE_EQHIST_CTRL_S control{};
     control.enMode = mode;
-    control.u32HistMem = *m_mem_info;
+    auto* aux = workspace();
+    control.u32HistMem = *aux;
     control.u32HistMem.u32Size = sizeof(IVE_EQUALIZE_RKST_CTRL_MEM_S);
-    if (m_mem_info->u32Size < control.u32HistMem.u32Size) {
+    if (aux->u32Size < control.u32HistMem.u32Size) {
         throw std::runtime_error("EqualizeHist workspace is too small.");
     }
     if (!histogram.empty()) std::copy(histogram.begin(), histogram.end(), control.u32HistArray);
     IVE_HANDLE handle{};
-    if (RK_MPI_IVE_EqualizeHist(&handle, m_img_u8c1_in1.get(), m_img_u8c1_out1.get(), &control, RK_TRUE) != RK_SUCCESS) {
+    if (RK_MPI_IVE_EqualizeHist(&handle, &gray1, scratch(Slot::Out1), &control, RK_TRUE) != RK_SUCCESS) {
         throw std::runtime_error("RK_MPI_IVE_EqualizeHist failed.");
     }
-    return std::make_tuple(copy_from_ive_buffer(m_img_u8c1_out1.get(), src.width, src.height), std::vector<uint32_t>{});
+    return std::make_tuple(copy_from_ive_buffer(scratch(Slot::Out1), src.width, src.height), std::vector<uint32_t>{});
 }
 
 ImageBuffer IVE::cast_8bit_ex(const ImageBuffer& src, IVE_8BIT_TO_8BIT_MODE_E mode,
@@ -577,16 +606,16 @@ ImageBuffer IVE::cast_16bit_ex(const ImageBuffer& src, IVE_16BIT_TO_8BIT_MODE_E 
     std::lock_guard<std::mutex> lock(m_mutex);
     ensure_buffers(src.width, src.height);
     if (unsigned_input) {
-        copy_to_ive_buffer(src, m_img_u16c1_in1.get());
+        copy_to_ive_buffer(src, scratch(Slot::U16));
     } else {
         visiong::bufstate::prepare_cpu_read(src);
-        auto* target = reinterpret_cast<RK_U16*>(m_img_u16c1_in1->au64VirAddr[0]);
+        auto* target = reinterpret_cast<RK_U16*>(scratch(Slot::U16)->au64VirAddr[0]);
         if (visiong::ive_internal::mmz_flush_start(target) != RK_SUCCESS) {
             throw std::runtime_error("16-bit cast failed to begin input staging.");
         }
         for (int y = 0; y < src.height; ++y) {
             const auto* source = static_cast<const int16_t*>(src.get_data()) + static_cast<size_t>(y) * src.w_stride;
-            auto* row = target + static_cast<size_t>(y) * m_img_u16c1_in1->au32Stride[0];
+            auto* row = target + static_cast<size_t>(y) * scratch(Slot::U16)->au32Stride[0];
             for (int x = 0; x < src.width; ++x) row[x] = static_cast<RK_U16>(std::abs(static_cast<int>(source[x])));
         }
         if (visiong::ive_internal::mmz_flush_end(target) != RK_SUCCESS) {
@@ -599,13 +628,13 @@ ImageBuffer IVE::cast_16bit_ex(const ImageBuffer& src, IVE_16BIT_TO_8BIT_MODE_E 
     control.u8Numerator = static_cast<RK_U8>(numerator);
     control.s8Bias = static_cast<RK_S8>(signed_output ? 0 : bias);
     IVE_HANDLE handle{};
-    IVE_IMAGE_S cast_source = *m_img_u16c1_in1;
+    IVE_IMAGE_S cast_source = *scratch(Slot::U16);
     // Cast HAL adds width to this field to obtain byte stride. / Cast HAL 将宽度加到此字段以获得字节步长。
-    cast_source.au32Stride[0] = 2 * m_img_u16c1_in1->au32Stride[0] - cast_source.u32Width;
-    if (RK_MPI_IVE_16BitTo8Bit(&handle, &cast_source, m_img_u8c1_out1.get(), &control, RK_TRUE) != RK_SUCCESS) {
+    cast_source.au32Stride[0] = 2 * scratch(Slot::U16)->au32Stride[0] - cast_source.u32Width;
+    if (RK_MPI_IVE_16BitTo8Bit(&handle, &cast_source, scratch(Slot::Out1), &control, RK_TRUE) != RK_SUCCESS) {
         throw std::runtime_error("RK_MPI_IVE_16BitTo8Bit failed.");
     }
-    ImageBuffer output = copy_from_ive_buffer(m_img_u8c1_out1.get(), src.width, src.height);
+    ImageBuffer output = copy_from_ive_buffer(scratch(Slot::Out1), src.width, src.height);
     if (unsigned_input || absolute) return output;
 
     // Restore signs after one unsigned hardware scaling call. No per-pixel software division is needed.

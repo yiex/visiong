@@ -20,6 +20,8 @@ public:
     DisplayFB(const DisplayFB&) = delete;
     DisplayFB& operator=(const DisplayFB&) = delete;
 
+    // Wait for the latest queued frame to reach framebuffer memory.
+    bool flush(int timeout_ms = 2000);
     void release();
     bool is_initialized() const;
 

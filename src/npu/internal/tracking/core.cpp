@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "core.h"
+#include "npu/internal/linear_sampling.h"
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -53,7 +54,7 @@ struct NanoTrackUpdateTiming
     double total_ms = 0.0;
 };
 
-static NanoTrackUpdateTiming g_last_update_timing;
+static thread_local NanoTrackUpdateTiming g_last_update_timing;
 
 struct NanoTrackProfileStats
 {
@@ -72,7 +73,7 @@ struct NanoTrackProfileStats
 
 static NanoTrackProfileStats& nanotrack_profile_stats()
 {
-    static NanoTrackProfileStats stats;
+    static thread_local NanoTrackProfileStats stats;
     return stats;
 }
 
@@ -297,6 +298,11 @@ static void pack_nchw_int8_to_nc1hwc2_requant(const tensor_data_s& src_nchw,
     const int8_t dst_fill = static_cast<int8_t>(std::max(-128, std::min(127, dst_zp)));
     std::fill(dst, dst + dst_nc1hwc2.attr.size, dst_fill);
 
+    // Quantization parameters are common to every element of this tensor.
+    // Use the same nearbyint and saturation policy for all 256 possible inputs.
+    std::array<int8_t, 256> lut;
+    for (int i = -128; i < 128; ++i)
+        lut[static_cast<uint8_t>(i)] = requant_int8_value(i, src_scale, src_zp, dst_scale, dst_zp);
     for (int n = 0; n < N; ++n)
     {
         for (int c = 0; c < C; ++c)
@@ -309,7 +315,7 @@ static void pack_nchw_int8_to_nc1hwc2_requant(const tensor_data_s& src_nchw,
                 {
                     const size_t src_idx = ((static_cast<size_t>(n) * C + c) * H + h) * W + w;
                     const size_t dst_idx = ((((static_cast<size_t>(n) * C1 + c1) * H + h) * W + w) * C2) + c2;
-                    dst[dst_idx] = requant_int8_value(src[src_idx], src_scale, src_zp, dst_scale, dst_zp);
+                    dst[dst_idx] = lut[static_cast<uint8_t>(src[src_idx])];
                 }
             }
         }
@@ -347,6 +353,8 @@ static void copy_bgr_to_input_tensor(const cv::Mat& src_bgr, tensor_data_s& tens
         }
     }
 
+    if (!tensor.data || dst_row_bytes > tensor.attr.size / static_cast<size_t>(h))
+        throw std::runtime_error("NanoTrack: insufficient image tensor storage");
     if (tensor.attr.type == NN_TENSOR_UINT8)
     {
         uint8_t* dst = static_cast<uint8_t*>(tensor.data);
@@ -364,19 +372,30 @@ static void copy_bgr_to_input_tensor(const cv::Mat& src_bgr, tensor_data_s& tens
     {
         const float scale = (tensor.attr.scale == 0.0f) ? 1.0f : tensor.attr.scale;
         const int32_t zp = tensor.attr.zp;
-        int8_t* dst = static_cast<int8_t*>(tensor.data);
-        memset(dst, 0, tensor.attr.size);
-        for (int row = 0; row < h; ++row)
-        {
-            const uint8_t* src_row = src_base + row * src_bgr.step;
-            int8_t* dst_row = reinterpret_cast<int8_t*>(reinterpret_cast<uint8_t*>(dst) + static_cast<size_t>(row) * dst_row_bytes);
-            for (int col = 0; col < w * c; ++col)
-            {
-                int q = static_cast<int>(std::round(static_cast<float>(src_row[col]) / scale + static_cast<float>(zp)));
-                q = std::max(-128, std::min(127, q));
-                dst_row[col] = static_cast<int8_t>(q);
+        auto* dst = static_cast<uint8_t*>(tensor.data);
+        const bool sign_flip = scale == 1.0f && zp == -128;
+        std::array<uint8_t, 256> lut;
+        if (!sign_flip) {
+            for (unsigned i = 0; i < lut.size(); ++i) {
+                float value = std::round(static_cast<float>(i) / scale + static_cast<float>(zp));
+                lut[i] = static_cast<uint8_t>(static_cast<int>(std::clamp(value, -128.f, 127.f)));
             }
         }
+        for (int row = 0; row < h; ++row)
+        {
+            const auto* src_row = src_base + row * src_bgr.step;
+            auto* dst_row = dst + static_cast<size_t>(row) * dst_row_bytes;
+            if (sign_flip) {
+                for (size_t col = 0; col < src_row_bytes; ++col)
+                    dst_row[col] = src_row[col] ^ 0x80;
+            } else {
+                for (size_t col = 0; col < src_row_bytes; ++col)
+                    dst_row[col] = lut[src_row[col]];
+            }
+            std::memset(dst_row + src_row_bytes, 0, dst_row_bytes - src_row_bytes);
+        }
+        const size_t bytes = dst_row_bytes * h;
+        std::memset(dst + bytes, 0, tensor.attr.size - bytes);
         return;
     }
 
@@ -462,129 +481,75 @@ NanoTrackCore::~NanoTrackCore()
 
 nn_error_e NanoTrackCore::LoadModel(const char *modelTName,const char *modelXName, const char *modelHName)
 {
-    // Load template model / Load template 模式l
+    // Check the entire trio before relying on any tensor index. Model mixups
+    // should leave the interpreter and other active trackers intact.
     auto ret = t_engine_->LoadModelFile(modelTName);
-    if (ret != NN_SUCCESS)
-    {
-        NN_LOG_ERROR("modelTName load model file failed");
-        return ret;
-    }
-    // get input tensor / get 输入 tensor
-    auto t_input_shapes = t_engine_->GetInputShapes();
-
-    nn_tensor_attr_to_cvimg_input_data(t_input_shapes[0], t_input_tensor_);
-    t_input_tensor_.data = malloc(t_input_tensor_.attr.size);
-
-    auto output_shapes = t_engine_->GetOutputShapes();
-    if (output_shapes[0].type == NN_TENSOR_FLOAT16 || output_shapes[0].type == NN_TENSOR_FLOAT)
-    {
-        t_want_float_ = true;
-        NN_LOG_WARNING("output tensor type is float16, want type set to float32");
-    }
-
-    for (size_t i = 0; i < output_shapes.size(); ++i)
-    {
-        tensor_data_s tensor;
-        tensor.attr.n_elems = output_shapes[i].n_elems;
-        tensor.attr.n_dims = output_shapes[i].n_dims;
-        for (uint32_t j = 0; j < output_shapes[i].n_dims; ++j)
-        {
-            tensor.attr.dims[j] = output_shapes[i].dims[j];
-        }
-        // tensor.attr.type = output_shapes[i].type; / tensor.attr.type = 输出_形状[i].type;
-        tensor.attr.type = t_want_float_ ? NN_TENSOR_FLOAT : NN_TENSOR_INT8;
-        tensor.attr.index = i;
-        tensor.attr.layout = output_shapes[i].layout;
-        tensor.attr.size = output_shapes[i].n_elems * nn_tensor_type_to_size(tensor.attr.type);
-        tensor.data = malloc(tensor.attr.size);
-        t_output_tensors_.push_back(tensor);
-        t_out_zps_.push_back(output_shapes[i].zp);
-        t_out_scales_.push_back(output_shapes[i].scale);
-    }
-
-    // Load search model / Load search 模式l
+    if (ret != NN_SUCCESS) return ret;
     ret = x_engine_->LoadModelFile(modelXName);
-    if (ret != NN_SUCCESS)
-    {
-        NN_LOG_ERROR("modelXName load model file failed");
-        return ret;
+    if (ret != NN_SUCCESS) return ret;
+    // This RV1106 head gave history-dependent results for identical input
+    // features. The template/search backbones do not require a scratch reset.
+    ret = h_engine_->LoadModelFile(modelHName, true);
+    if (ret != NN_SUCCESS) return ret;
+
+    const auto& ht = h_engine_->GetInputShapes();
+    const auto& out = h_engine_->GetOutputShapes();
+    if (ht.size() != 2 || out.size() != 2)
+        throw std::invalid_argument("NanoTrack: expected a two-input, two-output head");
+    auto check_backbone = [](NNEngine& net, tensor_data_s& image,
+                             int side, const tensor_attr_s& head) {
+        const auto& inputs = net.GetInputShapes();
+        const auto& outputs = net.GetOutputShapes();
+        if (inputs.size() != 1 || outputs.size() != 1)
+            throw std::invalid_argument("NanoTrack: expected a single-input, single-output backbone");
+        nn_tensor_attr_to_cvimg_input_data(inputs.front(), image);
+        if (image.attr.dims[1] != uint32_t(side) || image.attr.dims[2] != uint32_t(side)
+            || image.attr.dims[3] != 3)
+            throw std::invalid_argument("NanoTrack: check template (127x127) and search (255x255) model order");
+        const auto& feat = outputs.front();
+        if (feat.layout != NN_TENSOR_NCHW || feat.type != NN_TENSOR_INT8 ||
+            head.layout != NN_TENSOR_NHWC || head.type != NN_TENSOR_INT8 ||
+            feat.dims[1] != head.dims[3] || feat.dims[2] != head.dims[1] ||
+            feat.dims[3] != head.dims[2])
+            throw std::invalid_argument("NanoTrack: backbone and head INT8 feature maps do not match");
+    };
+    check_backbone(*t_engine_, t_input_tensor_, cfg.exemplar_size, ht[0]);
+    check_backbone(*x_engine_, x_input_tensor_, cfg.instance_size, ht[1]);
+    for (size_t i = 0; i < out.size(); ++i) {
+        if (out[i].layout != NN_TENSOR_NCHW || out[i].dims[1] != (i ? 4u : 2u) ||
+            out[i].dims[2] != uint32_t(cfg.score_size) || out[i].dims[3] != uint32_t(cfg.score_size))
+            throw std::invalid_argument("NanoTrack: expected a 15x15 classification and regression head");
     }
-    // get input tensor / get 输入 tensor
-    auto x_input_shapes = x_engine_->GetInputShapes();
 
-    nn_tensor_attr_to_cvimg_input_data(x_input_shapes[0], x_input_tensor_);
-    x_input_tensor_.data = malloc(x_input_tensor_.attr.size);
+    auto allocate = [](tensor_data_s& tensor) {
+        tensor.data = std::malloc(tensor.attr.size);
+        if (!tensor.data) throw std::bad_alloc();
+    };
+    nn_tensor_attr_to_tensor_input_data(ht[0], h_input_tensor_1);
+    nn_tensor_attr_to_tensor_input_data(ht[1], h_input_tensor_2);
+    allocate(t_input_tensor_);
+    allocate(x_input_tensor_);
+    allocate(h_input_tensor_1);
+    allocate(h_input_tensor_2);
 
-    output_shapes = x_engine_->GetOutputShapes();
-    if (output_shapes[0].type == NN_TENSOR_FLOAT16 || output_shapes[0].type == NN_TENSOR_FLOAT)
-    {
-        x_want_float_ = true;
-        NN_LOG_WARNING("output tensor type is float16, want type set to float32");
-    }
-
-    for (size_t i = 0; i < output_shapes.size(); ++i)
-    {
-        tensor_data_s tensor;
-        tensor.attr.n_elems = output_shapes[i].n_elems;
-        tensor.attr.n_dims = output_shapes[i].n_dims;
-        for (uint32_t j = 0; j < output_shapes[i].n_dims; ++j)
-        {
-            tensor.attr.dims[j] = output_shapes[i].dims[j];
+    auto prepare_outputs = [&](NNEngine& engine, auto& tensors, auto& zps, auto& scales, bool& as_float) {
+        const auto& shapes = engine.GetOutputShapes();
+        tensors.resize(shapes.size());
+        for (size_t i = 0; i < shapes.size(); ++i) {
+            auto& tensor = tensors[i];
+            tensor.attr = shapes[i];
+            if (tensor.attr.type == NN_TENSOR_FLOAT16)
+                tensor.attr.type = NN_TENSOR_FLOAT;
+            as_float |= tensor.attr.type == NN_TENSOR_FLOAT;
+            tensor.attr.size = tensor.attr.n_elems * nn_tensor_type_to_size(tensor.attr.type);
+            allocate(tensor);
+            zps.push_back(tensor.attr.zp);
+            scales.push_back(tensor.attr.scale);
         }
-        // tensor.attr.type = output_shapes[i].type; / tensor.attr.type = 输出_形状[i].type;
-        tensor.attr.type = x_want_float_ ? NN_TENSOR_FLOAT : NN_TENSOR_INT8;
-        tensor.attr.index = i;
-        tensor.attr.layout = output_shapes[i].layout;
-        tensor.attr.size = output_shapes[i].n_elems * nn_tensor_type_to_size(tensor.attr.type);
-        tensor.data = malloc(tensor.attr.size);
-        x_output_tensors_.push_back(tensor);
-        x_out_zps_.push_back(output_shapes[i].zp);
-        x_out_scales_.push_back(output_shapes[i].scale);
-    }
-
-    // Load head model / Load head 模式l
-    ret = h_engine_->LoadModelFile(modelHName);
-    if (ret != NN_SUCCESS)
-    {
-        NN_LOG_ERROR("modelHName load model file failed");
-        return ret;
-    }
-
-    // get input tensor / get 输入 tensor
-    auto h_input_shapes = h_engine_->GetInputShapes();
-
-    nn_tensor_attr_to_tensor_input_data(h_input_shapes[0], h_input_tensor_1);
-    h_input_tensor_1.data = malloc(h_input_tensor_1.attr.size);
-
-    nn_tensor_attr_to_tensor_input_data(h_input_shapes[1], h_input_tensor_2);
-    h_input_tensor_2.data = malloc(h_input_tensor_2.attr.size);
-
-    output_shapes = h_engine_->GetOutputShapes();
-    if (output_shapes[0].type == NN_TENSOR_FLOAT16 || output_shapes[0].type == NN_TENSOR_FLOAT)
-    {
-        h_want_float_ = true;
-        NN_LOG_WARNING("output tensor type is float16, want type set to float32");
-    }
-
-    for (size_t i = 0; i < output_shapes.size(); ++i)
-    {
-        tensor_data_s tensor;
-        tensor.attr.n_elems = output_shapes[i].n_elems;
-        tensor.attr.n_dims = output_shapes[i].n_dims;
-        for (uint32_t j = 0; j < output_shapes[i].n_dims; ++j)
-        {
-            tensor.attr.dims[j] = output_shapes[i].dims[j];
-        }
-        // tensor.attr.type = output_shapes[i].type; / tensor.attr.type = 输出_形状[i].type;
-        tensor.attr.type = h_want_float_ ? NN_TENSOR_FLOAT : NN_TENSOR_INT8;
-        tensor.attr.index = i;
-        tensor.attr.layout = output_shapes[i].layout;
-        tensor.attr.size = output_shapes[i].n_elems * nn_tensor_type_to_size(tensor.attr.type);
-        tensor.data = malloc(tensor.attr.size);
-        h_output_tensors_.push_back(tensor);
-        h_out_zps_.push_back(output_shapes[i].zp);
-        h_out_scales_.push_back(output_shapes[i].scale);
-    }
+    };
+    prepare_outputs(*t_engine_, t_output_tensors_, t_out_zps_, t_out_scales_, t_want_float_);
+    prepare_outputs(*x_engine_, x_output_tensors_, x_out_zps_, x_out_scales_, x_want_float_);
+    prepare_outputs(*h_engine_, h_output_tensors_, h_out_zps_, h_out_scales_, h_want_float_);
 
     if (!t_out_scales_.empty() && !x_out_scales_.empty())
     {
@@ -676,6 +641,14 @@ void NanoTrackCore::init(const cv::Mat &img, cv::Rect bbox)
         throw std::runtime_error("NanoTrackCore::init template backbone run failed, ret=" + std::to_string(static_cast<int>(t_ret)));
     }
 
+    // The template contribution is immutable until the next init().
+    pack_nchw_int8_to_nc1hwc2_requant(
+        t_output_tensors_[0], h_input_tensor_1,
+        t_out_scales_[0], t_out_zps_[0],
+        h_input_tensor_1.attr.scale, h_input_tensor_1.attr.zp);
+
+    this->state.bbox = bbox;
+    this->state.cls_score_max = 0;
     this->state.channel_ave=avg_chans;
     this->state.im_h=img.rows;
     this->state.im_w=img.cols;
@@ -770,34 +743,9 @@ cv::Mat NanoTrackCore::get_subwindow_tracking(const cv::Mat &im, cv::Point2f pos
 {
     float c = (float)(original_sz + 1) / 2;
     int context_xmin = pos.x - c + 0.5;
-    int context_xmax = context_xmin + original_sz - 1;
     int context_ymin = pos.y - c + 0.5;
-    int context_ymax = context_ymin + original_sz - 1;
-
-    int left_pad = int(std::max(0, -context_xmin));
-    int top_pad = int(std::max(0, -context_ymin));
-    int right_pad = int(std::max(0, context_xmax - im.cols + 1));
-    int bottom_pad = int(std::max(0, context_ymax - im.rows + 1));
-    context_xmin += left_pad;
-    context_xmax += left_pad;
-    context_ymin += top_pad;
-    context_ymax += top_pad;
-
-    cv::Mat im_path_original;
-
-    if (top_pad > 0 || left_pad > 0 || right_pad > 0 || bottom_pad > 0)
-    {
-        cv::Mat te_im = cv::Mat::zeros(im.rows + top_pad + bottom_pad, im.cols + left_pad + right_pad, CV_8UC3);
-       
-        cv::copyMakeBorder(im, te_im, top_pad, bottom_pad, left_pad, right_pad, cv::BORDER_CONSTANT, channel_ave);
-        im_path_original = te_im(cv::Rect(context_xmin, context_ymin, context_xmax - context_xmin + 1, context_ymax - context_ymin + 1));
-    }
-    else
-        im_path_original = im(cv::Rect(context_xmin, context_ymin, context_xmax - context_xmin + 1, context_ymax - context_ymin + 1));
-
-    cv::Mat im_path;
-    cv::resize(im_path_original, im_path, cv::Size(model_sz, model_sz));
-    return im_path; 
+    return visiong::npu::sampling::search_patch(im,
+        cv::Rect(context_xmin, context_ymin, original_sz, original_sz), model_sz, channel_ave);
 }
 
 
@@ -838,10 +786,6 @@ void NanoTrackCore::update(const cv::Mat &x_crops, cv::Point2f &target_pos, cv::
         stage_start = SteadyClock::now();
     }
 
-    pack_nchw_int8_to_nc1hwc2_requant(
-        t_output_tensors_[0], h_input_tensor_1,
-        t_out_scales_[0], t_out_zps_[0],
-        h_input_tensor_1.attr.scale, h_input_tensor_1.attr.zp);
     pack_nchw_int8_to_nc1hwc2_requant(
         x_output_tensors_[0], h_input_tensor_2,
         x_out_scales_[0], x_out_zps_[0],

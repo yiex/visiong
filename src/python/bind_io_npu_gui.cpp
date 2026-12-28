@@ -1,10 +1,56 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "internal/bindings_common.h"
+#if VISIONG_WITH_GUI
+#include "visiong/modules/TouchGUI.h"
+#endif
+#if VISIONG_WITH_NPU
+#include "visiong/npu/NPUPipeline.h"
+#endif
 #include <cstring>
 
 namespace {
 
 #if VISIONG_WITH_NPU
+ssize_t numpy_length(size_t count, size_t item_size = 1) {
+    if (count > static_cast<size_t>(PY_SSIZE_T_MAX) / item_size)
+        throw std::length_error("Output tensor is too large for Python");
+    return static_cast<ssize_t>(count);
+}
+
+py::array_t<float> tensor_float_array(const LowLevelNPU& model, int index, bool dequantize, bool sync) {
+    const size_t count = model.output_float_count(index);
+    const auto length = numpy_length(count, sizeof(float));
+    std::vector<ssize_t> shape;
+    size_t expected = 1;
+    for (const int64_t d : model.output_shape(index)) {
+        if (d <= 0 || uint64_t(d) > count / expected) {
+            shape.clear();
+            break;
+        }
+        shape.push_back(static_cast<ssize_t>(d));
+        expected *= static_cast<size_t>(d);
+    }
+    if (shape.empty() || expected != count) shape = {length};
+    py::array_t<float> result(shape);
+    float* ptr = result.mutable_data();
+    {
+        py::gil_scoped_release release;
+        model.copy_output_float(index, ptr, count, dequantize, sync);
+    }
+    return result;
+}
+
+py::array_t<uint8_t> tensor_raw_array(const LowLevelNPU& model, int index, bool sync) {
+    const auto bytes = model.output_byte_count(index, false);
+    py::array_t<uint8_t> result(numpy_length(bytes));
+    uint8_t* ptr = result.mutable_data();
+    {
+        py::gil_scoped_release release;
+        model.copy_output_bytes(index, ptr, bytes, false, sync);
+    }
+    return result;
+}
+
 ASRResult infer_asr_from_numpy(ASR& self,
                                py::array_t<float, py::array::c_style | py::array::forcecast> features) {
     const py::buffer_info info = features.request();
@@ -79,6 +125,9 @@ void bind_io_devices(py::module_& m) {
                           const py::object& height, 
                           const py::object& rotation) 
         {
+            const int fields = int(!width.is_none()) + int(!height.is_none()) + int(!rotation.is_none());
+            if (fields && fields != 3)
+                throw py::value_error("Provide original_width, original_height and rotation_degrees together");
             auto device = create_touch_device(chip_model, i2c_bus);
             if (!device) {
                 throw py::value_error("Failed to create touch device for model: " + chip_model);
@@ -265,6 +314,8 @@ void bind_io_devices(py::module_& m) {
         .def("display", static_cast<bool (DisplayFB::*)(const ImageBuffer&, const std::tuple<int, int, int, int>&)>(&DisplayFB::display),
             "img_buf"_a, "roi"_a, py::call_guard<py::gil_scoped_release>(),
             "Displays the image region (x, y, w, h) on the framebuffer. Returns True on success.")
+        .def("flush", &DisplayFB::flush, "timeout_ms"_a=2000, py::call_guard<py::gil_scoped_release>(),
+             "Wait for the most recent frame to reach framebuffer memory.")
         .def("release", &DisplayFB::release, py::call_guard<py::gil_scoped_release>(), "Releases framebuffer resources.")
         .def("is_initialized", &DisplayFB::is_initialized, "Returns True if the framebuffer is initialized.")
         .def_static("is_any_active", &DisplayFB::is_any_active, "Returns True when any DisplayFB instance is active.")
@@ -298,6 +349,19 @@ void bind_npu(py::module_& m) {
         .def_readonly("landmarks", &Detection::landmarks, "RetinaFace only: list of 5 (x, y) float coords: [left_eye, right_eye, nose, left_mouth, right_mouth]; empty for other models.")
         .def_readonly("keypoints", &Detection::keypoints, "Pose model (YOLO11_POSE): list of (x, y, score); empty for non-pose models.")
         .def_readonly("mask_points", &Detection::mask_points, "YOLO11_SEG only: list of (x, y) contour points; empty for other models.")
+        .def_property_readonly("mask_area", &Detection::mask_area,
+             "Foreground pixels in the instance mask, or zero if absent.")
+        .def_property_readonly("mask", [](const Detection& d) -> py::object {
+            if (!d.mask) return py::none();
+            const auto [x, y, w, h] = d.box;
+            py::array_t<uint8_t> result({h, w});
+            d.copy_mask(result.mutable_data(), result.size());
+            return result;
+        }, "Independent uint8[h,w] bitmap, 0 or 255, relative to box, or None.")
+        .def("draw", &Detection::draw, "image"_a, "color"_a=Detection::Color{46,220,168},
+             "alpha"_a=.42f, "keypoint_threshold"_a=.5f, "show_box"_a=true,
+             "show_label"_a=true, "thickness"_a=2, py::call_guard<py::gil_scoped_release>(),
+             "Draw the instance mask, skeleton and label in place. Color is RGB.")
         .def("__repr__", [](const Detection &d) {
             return "<Detection label='" + d.label + "', score=" + std::to_string(d.score) + ">";
         });
@@ -315,6 +379,28 @@ void bind_npu(py::module_& m) {
         .def("__repr__", [](const LineSegment& l) {
             return "<LineSegment score=" + std::to_string(l.score) + ", length=" + std::to_string(l.length) + ">";
         });
+
+    py::class_<NPUResult>(m, "NPUResult")
+        .def_readonly("frame_id", &NPUResult::frame_id)
+        .def_readonly("latency_us", &NPUResult::latency_us)
+        .def_readonly("inference_us", &NPUResult::inference_us)
+        .def_readonly("detections", &NPUResult::detections);
+    py::class_<NPUPipeline>(m, "NPUPipeline")
+        .def(py::init<NPU&>(), "model"_a, py::keep_alive<1, 2>())
+        .def("submit", &NPUPipeline::submit, "image"_a, "frame_id"_a=-1, "roi"_a=std::make_tuple(0,0,0,0),
+             "model_format"_a="rgb", "copy"_a=false, py::call_guard<py::gil_scoped_release>(),
+             "Queue a detection. A newer waiting frame replaces an older one. Keep DMA images read-only "
+             "until that frame or a later result arrives. Use copy=True for mutable input.")
+        .def("poll", &NPUPipeline::poll, "timeout_ms"_a=0, py::call_guard<py::gil_scoped_release>(),
+             "Consume the latest NPUResult, or None when no result is ready.")
+        .def("stats", [](const NPUPipeline& pipeline) {
+            const auto p = pipeline.stats();
+            return py::dict("submitted"_a=p.submitted, "completed"_a=p.completed, "superseded"_a=p.superseded,
+                            "queue_copies"_a=p.queue_copies, "errors"_a=p.errors, "uncollected"_a=p.uncollected,
+                            "pending"_a=p.pending, "busy"_a=p.busy, "closed"_a=p.closed);
+        })
+        .def("close", &NPUPipeline::close, py::call_guard<py::gil_scoped_release>(),
+             "Drain the active and waiting jobs, then stop. The last result is still available to poll.");
 
     py::class_<NPU>(m, "NPU")
         .def(py::init([](const std::string& model_type_str,
@@ -340,11 +426,26 @@ void bind_npu(py::module_& m) {
         "box"_a = 0.25f, "nms"_a = 0.45f,
         "Initializes NPU with ModelType enum, model_path, optional label_path, box_thresh (default 0.25), nms_thresh (default 0.45; ignored for NMS-free YOLO26).")
 
-        .def("infer", &NPU::infer,
+        .def("pipeline", [](NPU& model) { return std::make_unique<NPUPipeline>(model); },
+             py::keep_alive<0, 1>(), "Create a bounded asynchronous detector using this model.")
+        .def("preprocess_info", [](const NPU& npu) {
+            const auto p = npu.preprocess_info();
+            return py::dict("roi"_a=p.roi, "destination"_a=p.destination, "scale"_a=p.scale,
+                            "rga_ops"_a=p.rga_ops, "uploaded"_a=p.uploaded, "padding_fill"_a=p.padding_fill,
+                            "native_split"_a=p.native_split, "prepare_ms"_a=p.prepare_ms,
+                            "run_ms"_a=p.run_ms, "decode_ms"_a=p.decode_ms,
+                            "backend"_a=(p.rga_ops == 0 ? "idle" : p.separate_conversion ? "rga_convert" : "rga"));
+        }, "Reports the last detection input transformation, in image and tensor pixels.")
+        .def("infer", [](NPU& npu, ImageBuffer& image, const std::tuple<int,int,int,int>& roi,
+                          const std::string& format, bool draw) {
+                 auto result = npu.infer(image, roi, format);
+                 if (draw) Detection::draw_all(image, result);
+                 return result;
+             },
              "img_buf"_a, "roi"_a = std::make_tuple(0, 0, 0, 0),
-             "model_format"_a = "rgb",
+             "model_format"_a = "rgb", py::kw_only(), "draw"_a = false,
              py::call_guard<py::gil_scoped_release>(),
-             "Runs inference. For detection/pose models (YOLOv5, RetinaFace, YOLO26, YOLO11, YOLO11_SEG, YOLO11_POSE) returns a list of Detection. "
+             "Runs inference. For detection/pose models (YOLOv5, RetinaFace, YOLO26, YOLO11, YOLO11_SEG, YOLO11_POSE) returns a list of Detection. Set draw=True to draw all results in place. "
              "For FACENET use get_face_feature(); for LPRNET use recognize_plate(). model_format: 'rgb' or 'bgr'. "
              "Does not support grayscale input.")
 
@@ -416,11 +517,11 @@ void bind_npu(py::module_& m) {
              "Resets an input tensor attr to its startup value.")
         .def("set_input_bytes", [](LowLevelNPU& self, int index, py::bytes payload,
                                      bool zero_pad, bool sync_to_device) {
-            std::string raw = payload;
-            {
-                py::gil_scoped_release release;
-                self.set_input_buffer(index, raw.data(), raw.size(), zero_pad, sync_to_device);
-            }
+            // payload is immutable and stays alive while the GIL is released.
+            const char* src = PyBytes_AS_STRING(payload.ptr());
+            const auto size = static_cast<size_t>(PyBytes_GET_SIZE(payload.ptr()));
+            py::gil_scoped_release release;
+            self.set_input_buffer(index, src, size, zero_pad, sync_to_device);
         },
              "index"_a, "payload"_a,
              "zero_pad"_a = true,
@@ -459,8 +560,9 @@ void bind_npu(py::module_& m) {
              "keep_aspect"_a = true,
              "pad_value"_a = 114,
              "driver_convert"_a = true,
+             "fast"_a = false,
              py::call_guard<py::gil_scoped_release>(),
-             "Writes ImageBuffer into input tensor memory using RGA path when possible.")
+             "Write to tensor DMA. fast=True also fuses YUV scaling and color conversion at chroma edges.")
         .def("sync_input_to_device", &LowLevelNPU::sync_input_to_device, "index"_a,
              py::call_guard<py::gil_scoped_release>())
         .def("sync_output_from_device", &LowLevelNPU::sync_output_from_device, "index"_a,
@@ -477,85 +579,30 @@ void bind_npu(py::module_& m) {
              "timeout_ms"_a = 0,
              py::call_guard<py::gil_scoped_release>())
         .def("output_bytes", [](LowLevelNPU& self, int index, bool with_stride, bool sync_from_device) {
-            std::vector<uint8_t> raw;
+            const size_t bytes = self.output_byte_count(index, with_stride);
+            PyObject* object = PyBytes_FromStringAndSize(nullptr, numpy_length(bytes));
+            if (!object) throw py::error_already_set();
+            auto result = py::reinterpret_steal<py::bytes>(object);
+            char* ptr = PyBytes_AS_STRING(object);
             {
                 py::gil_scoped_release release;
-                raw = self.output_bytes(index, with_stride, sync_from_device);
+                self.copy_output_bytes(index, ptr, bytes, with_stride, sync_from_device);
             }
-            return py::bytes(reinterpret_cast<const char*>(raw.data()), raw.size());
+            return result;
         },
              "index"_a,
              "with_stride"_a = false,
              "sync_from_device"_a = true,
              "Returns raw output bytes.")
-        .def("output_float", [](LowLevelNPU& self, int index, bool dequantize_if_needed, bool sync_from_device) {
-            std::vector<float> values;
-            std::vector<int64_t> shape64;
-            {
-                py::gil_scoped_release release;
-                values = self.output_float(index, dequantize_if_needed, sync_from_device);
-                shape64 = self.output_shape(index);
-            }
-            std::vector<ssize_t> shape;
-            shape.reserve(shape64.size());
-            size_t expected = 1;
-            for (int64_t d : shape64) {
-                const ssize_t dim = static_cast<ssize_t>(d);
-                shape.push_back(dim);
-                if (d > 0) {
-                    expected *= static_cast<size_t>(d);
-                }
-            }
-            if (shape.empty() || expected != values.size()) {
-                shape = {static_cast<ssize_t>(values.size())};
-            }
-            py::array_t<float> out(shape);
-            if (!values.empty()) {
-                std::memcpy(out.mutable_data(), values.data(), values.size() * sizeof(float));
-            }
-            return out;
-        },
+        .def("output_float", &tensor_float_array,
              "index"_a,
              "dequantize_if_needed"_a = true,
              "sync_from_device"_a = true,
              "Returns output tensor as float32 numpy array (dequantized when possible).")
-        .def("output_array", [](LowLevelNPU& self, int index, bool dequantize_if_needed, bool sync_from_device) {
-            if (dequantize_if_needed) {
-                std::vector<float> values;
-                std::vector<int64_t> shape64;
-                {
-                    py::gil_scoped_release release;
-                    values = self.output_float(index, true, sync_from_device);
-                    shape64 = self.output_shape(index);
-                }
-                std::vector<ssize_t> shape;
-                shape.reserve(shape64.size());
-                size_t expected = 1;
-                for (int64_t d : shape64) {
-                    shape.push_back(static_cast<ssize_t>(d));
-                    if (d > 0) {
-                        expected *= static_cast<size_t>(d);
-                    }
-                }
-                if (shape.empty() || expected != values.size()) {
-                    shape = {static_cast<ssize_t>(values.size())};
-                }
-                py::array_t<float> out(shape);
-                if (!values.empty()) {
-                    std::memcpy(out.mutable_data(), values.data(), values.size() * sizeof(float));
-                }
-                return py::object(out);
-            }
-            std::vector<uint8_t> raw;
-            {
-                py::gil_scoped_release release;
-                raw = self.output_bytes(index, false, sync_from_device);
-            }
-            py::array_t<uint8_t> out(raw.size());
-            if (!raw.empty()) {
-                std::memcpy(out.mutable_data(), raw.data(), raw.size());
-            }
-            return py::object(out);
+        .def("output_array", [](LowLevelNPU& self, int index, bool dequantize_if_needed,
+                                bool sync_from_device) -> py::object {
+            if (dequantize_if_needed) return tensor_float_array(self, index, true, sync_from_device);
+            return tensor_raw_array(self, index, sync_from_device);
         },
              "index"_a,
              "dequantize_if_needed"_a = true,
@@ -803,141 +850,118 @@ void bind_npu(py::module_& m) {
              "Last measured optional char-LM rerank time in microseconds.")
         .def_property_readonly("last_total_run_us", &ASR::last_total_run_us,
              "Last measured total wrapper run time in microseconds.");
-
-    // Register nk_command_buffer as an opaque pybind handle.
-    // 将 nk_command_buffer 注册为 pybind 使用的不透明句柄。
 }
 #endif
 
 #if VISIONG_WITH_GUI
 void bind_gui(py::module_& m) {
-    py::class_<nk_command_buffer>(m, "Canvas", "An opaque handle to a Nuklear drawing canvas.");
-
-    py::class_<GUIManager>(m, "GUI", "Nuklear GUI Manager")
-        .def(py::init([](int width, int height, const py::object& font_path_obj, const py::object& pre_chars_obj) {
-            std::string font_path = "";
-            if (!font_path_obj.is_none()) {
-                font_path = font_path_obj.cast<std::string>();
+    using UI = visiong::TouchGUI;
+    py::class_<UI>(m,"_TouchGUI")
+        .def(py::init<int,int,const std::string&,const std::string&>())
+        .def(py::init<int,int,const std::string&,const std::string&,int>())
+        .def("begin", [](UI& ui, const py::object& touch, float dt, int sw, int sh,
+                         const std::string& name, const std::string& title, const std::string& action,
+                         bool back, bool overlay, bool editing) {
+            const visiong::TouchPage page{name,title,action,back,overlay,editing};
+            if (py::isinstance<TouchDevice>(touch)) {
+                if (dt != 0) throw std::invalid_argument("Pass coordinates or [] when specifying dt");
+                ui.read(page,touch.cast<TouchDevice&>(),sw,sh);
+            } else {
+                ui.begin(page,touch.cast<std::vector<std::pair<int,int>>>(),dt);
             }
-            std::string pre_chars = "";
-            if (!pre_chars_obj.is_none()) {
-                pre_chars = pre_chars_obj.cast<std::string>();
-            }
-            return std::make_unique<GUIManager>(width, height, font_path, pre_chars);
-        }), "width"_a, "height"_a, "font"_a = py::none(), "predefine_chars"_a = py::none(),
-        R"(Initializes the GUI manager. 
-    Font configuration must be provided here.
-
-    Args:
-        width (int): Width of the GUI canvas.
-        height (int): Height of the GUI canvas.
-        font (str, optional): Path to a custom TTF font file. Defaults to 'assets/font.ttf' if it exists, otherwise uses a built-in font.
-        predefine_chars (str, optional): A string of characters to bake into the font atlas to save memory (e.g., '?????23').
-    )")
-        .def("begin_frame", &GUIManager::begin_frame, "touch_device"_a,
-             "Starts a new frame. Pass Touch device or None. Call before any widgets.")
-        .def("begin_window", &GUIManager::begin_window, "title"_a, "x"_a, "y"_a, "w"_a, "h"_a, "flags"_a = "border|movable|scalable|minimizable|title",
-             "Begins a window. x,y,w,h are floats. Returns True if the window is visible.")
-        .def("end_window", &GUIManager::end_window, "Ends the current window.")
-        .def("end_frame", &GUIManager::end_frame, "target_image"_a,
-             "Ends the frame and renders the GUI into the given ImageBuffer.")
-        .def("layout_row_dynamic", &GUIManager::layout_row_dynamic, "height"_a, "cols"_a = 1,
-             "Starts a row with dynamic column widths. cols: number of widgets in the row.")
-        .def("layout_row_static", &GUIManager::layout_row_static, "height"_a, "item_width"_a, "cols"_a,
-             "Starts a row with fixed widget width.")
-        .def("layout_row_begin", &GUIManager::layout_row_begin, "format"_a, "row_height"_a, "cols"_a,
-             "Begins a row with custom format (e.g. percentage). Use layout_row_push then layout_row_end.")
-        .def("layout_row_push", &GUIManager::layout_row_push, "value"_a, "Pushes a column size (after layout_row_begin).")
-        .def("layout_row_end", &GUIManager::layout_row_end, "Ends the row started by layout_row_begin.")
-        .def("group_begin", &GUIManager::group_begin, "title"_a, "flags"_a = "border",
-             "Begins a group. Returns True if the group is visible. Must call group_end after.")
-        .def("group_end", &GUIManager::group_end, "Ends the current group.")
-        .def("label", &GUIManager::label, "text"_a, "align"_a = "left", "Draws a label. align: 'left', 'right', 'center'.")
-        .def("label_wrap", &GUIManager::label_wrap, "text"_a, "Draws a label with word wrapping.")
-        .def("button", &GUIManager::button, "label"_a, "Returns True if the button was clicked.")
-        .def("slider", &GUIManager::slider, "label"_a, "value"_a, "min"_a, "max"_a, "step"_a,
-             "Slider widget. Touch interaction is relative-drag based: press anywhere in range, then slide horizontally to adjust.")
-        .def("checkbox", &GUIManager::checkbox, "label"_a, "is_checked"_a,
-             "Checkbox. Returns the new checked state (bool).")
-        .def("option", &GUIManager::option, "label"_a, "is_active"_a,
-             "Radio option. Returns True if this option is selected.")
-        .def("edit_string", &GUIManager::edit_string, "text"_a, "max_len"_a = 256,
-             "Single-line text edit. Returns (changed: bool, text: str).")
-        .def("progress", &GUIManager::progress, "current"_a, "max"_a, "is_modifyable"_a = true,
-             "Progress bar. If modifiable, touch interaction is relative-drag based rather than absolute jump-to-position.")
-        .def("button_image", &GUIManager::button_image, "image"_a, "Creates a clickable button from an ImageBuffer. Returns True if clicked.")
-        .def("tree_node", &GUIManager::tree_node, "title"_a, "is_expanded"_a,
-             "Begins a tree node. Returns True if expanded. Call tree_pop when done with children.")
-        .def("tree_pop", &GUIManager::tree_pop, "Ends the current tree node.")
-        .def("property_int", &GUIManager::property_int, "name"_a, "value"_a, "min"_a, "max"_a, "step"_a, "inc_per_pixel"_a = 1.0f,
-             "Integer property control. Touch drag adjusts by horizontal delta instead of jumping to an absolute position.")
-        .def("property_float", &GUIManager::property_float, "name"_a, "value"_a, "min"_a, "max"_a, "step"_a, "inc_per_pixel"_a = 1.0f,
-             "Float property control. Touch drag adjusts by horizontal delta instead of jumping to an absolute position.")
-        .def("combo_begin", &GUIManager::combo_begin, "text"_a, "width"_a, "height"_a,
-             "Begins a combo box. Popup placement is touch-first and constrained within the parent window.")
-        .def("combo_item", &GUIManager::combo_item, "text"_a, "Adds an item to the current combo. Returns True if selected.")
-        .def("combo_end", &GUIManager::combo_end, "Ends the combo box.")
-        .def("contextual_begin", &GUIManager::contextual_begin, "width"_a, "height"_a,
-             "Begins a contextual menu. On touch devices this is typically opened via long press, with popup placement constrained to the parent window.")
-        .def("contextual_item", &GUIManager::contextual_item, "text"_a, "Adds an item to the contextual menu. Returns True if clicked.")
-        .def("contextual_end", &GUIManager::contextual_end, "Ends the contextual menu.")
-
-        .def("chart_begin", &GUIManager::chart_begin, "type"_a, "count"_a, "min_val"_a, "max_val"_a, "Begins a chart section. Type can be 'lines' or 'columns'.")
-        .def("chart_push", &GUIManager::chart_push, "value"_a, "Pushes a new value to the active chart.")
-        .def("chart_end", &GUIManager::chart_end, "Ends the chart section.")
-        .def("menubar_begin", &GUIManager::menubar_begin, "Begins a menubar at the top of the current window.")
-        .def("menubar_end", &GUIManager::menubar_end, "Ends the menubar section.")
-        .def("menu_begin", &GUIManager::menu_begin, "label"_a, "width"_a, "height"_a, "Begins a dropdown menu.")
-        .def("input_is_pointer_down_in_rect", &GUIManager::input_is_pointer_down_in_rect, "rect"_a, "primary_pointer"_a = true,
-             "Touch-first alias of input_is_mouse_down_in_rect. Returns True if the primary pointer is held inside the rect.")
-        .def("input_is_pointer_dragging_in_rect", &GUIManager::input_is_pointer_dragging_in_rect,
-             "Touch-first alias of input_is_mouse_dragging_in_rect. Returns drag state and delta, including momentum when active.")
-        .def("is_title_bar_active", &GUIManager::is_title_bar_active,
-             "Touch-first alias of is_title_bar_pressed. Returns True while the title bar is held or being dragged.")
-        .def("get_scroll_delta_y", &GUIManager::get_scroll_delta_y,
-             "Touch-first alias of get_smart_scroll_dy. Returns current scroll delta, including momentum when active.")
-        .def("menu_item", &GUIManager::menu_item, "label"_a, "Adds a clickable item to a menu.")
-        .def("menu_end", &GUIManager::menu_end, "Ends the menu section.")
-        .def("tooltip", &GUIManager::tooltip, "text"_a, "Shows a tooltip for the previously declared widget. On touch devices it appears on long press.")
-
-        .def("get_canvas", &GUIManager::get_canvas, py::return_value_policy::reference,
-             "Returns the current window's Canvas for custom drawing (stroke_line, fill_rect, draw_text, etc.).")
-        .def("widget_bounds", &GUIManager::widget_bounds, "canvas"_a,
-             "Returns (x, y, w, h) of the last laid-out widget. Pass the canvas from get_canvas.")
-        .def("input_is_mouse_down_in_rect", &GUIManager::input_is_mouse_down_in_rect, "rect"_a, "left_mouse"_a = true,
-             "Returns True if the primary pointer is held inside the given (x,y,w,h) rect. On touch devices this follows finger contact.")
-        .def("window_set_focus", &GUIManager::window_set_focus, "name"_a,
-             "Sets focus to the window with the given name.")
-        .def("window_drag_from_pos", &GUIManager::window_drag_from_pos, "canvas"_a,
-             "Direct-manipulation window drag. On touch devices this moves the current window while dragging its title bar.")
-        .def("window_set_scroll", &GUIManager::window_set_scroll, "scroll_y"_a,
-             "Sets the current window's vertical scroll offset.")
-        .def("input_is_mouse_dragging_in_rect", &GUIManager::input_is_mouse_dragging_in_rect,
-             "Returns (is_dragging, scroll_dy, (x,y,w,h) content_rect). On touch devices scroll_dy includes locked-axis drag and fling momentum.")
-        .def("is_title_bar_pressed", &GUIManager::is_title_bar_pressed,
-             "Returns True if the current window title bar is actively held or dragged.")
-        .def("get_content_height", &GUIManager::get_content_height,
-             "Returns the content area height of the current layout.")
-        .def("push_style_vec2", &GUIManager::push_style_vec2, "name"_a, "x"_a, "y"_a,
-             "Pushes a vec2 style. name: 'padding' or 'spacing'. Must be popped with pop_style.")
-        .def("pop_style", &GUIManager::pop_style, "Pops the last pushed style (e.g. vec2).")
-        .def("get_smart_scroll_dy", &GUIManager::get_smart_scroll_dy,
-             "Returns touch-first scroll delta for the current window, including momentum when active.")
-        .def("stroke_line", &GUIManager::stroke_line, "canvas"_a, "x0"_a, "y0"_a, "x1"_a, "y1"_a, "thickness"_a, "color"_a,
-             "Draws a line on the canvas. color: (R,G,B,A).")
-        .def("stroke_rect", &GUIManager::stroke_rect, "canvas"_a, "x"_a, "y"_a, "w"_a, "h"_a, "rounding"_a, "thickness"_a, "color"_a,
-             "Draws a rectangle outline. color: (R,G,B,A).")
-        .def("fill_rect", &GUIManager::fill_rect, "canvas"_a, "x"_a, "y"_a, "w"_a, "h"_a, "rounding"_a, "color"_a,
-             "Fills a rectangle. color: (R,G,B,A).")
-        .def("draw_text", &GUIManager::draw_text, "canvas"_a, "x"_a, "y"_a, "text"_a, "color"_a,
-             "Draws text at (x,y). color: (R,G,B,A).")
-        .def("set_style_color", &GUIManager::set_style_color, "property_name"_a, "color"_a,
-             "Sets a theme color. property_name: 'text', 'header_bg', 'button_normal', 'button_hover', 'button_active'. color: (R,G,B,A).")
-        .def("set_style_button_rounding", &GUIManager::set_style_button_rounding, "rounding"_a,
-             "Sets button corner rounding radius.")
-        .def("set_style_window_rounding", &GUIManager::set_style_window_rounding, "rounding"_a,
-             "Sets window corner rounding radius.")
-        .def("set_window_background_color", &GUIManager::set_window_background_color, "color"_a,
-             "Sets the current window background color. color: (R,G,B,A).");
+        })
+        .def("set_theme",&UI::set_theme)
+        .def("reset_scroll",&UI::reset_scroll)
+        .def("point",&UI::point)
+        .def("roi",&UI::roi)
+        .def("image",&UI::image)
+        .def("checkbox",&UI::checkbox)
+        .def("collapse",&UI::collapse)
+        .def("radio",&UI::radio)
+        .def("wheel",&UI::wheel)
+        .def("dpad",&UI::dpad)
+        .def("text",&UI::text)
+        .def("log",&UI::log)
+        .def("spinner",&UI::spinner)
+        .def("histogram",&UI::histogram)
+        .def("gallery",[](UI& ui,const py::object& images,int count,int columns,int height,
+                          const std::string& fit,const std::string& id) {
+            // Keep a lazily produced Python image alive until its storage is
+            // retained. The provider never holds on to off-screen thumbnails.
+            py::object current;
+            return ui.gallery(count,[&](int i) -> const ImageBuffer& {
+                current=images[py::int_(i)];
+                if (!py::isinstance<ImageBuffer>(current))
+                    throw py::type_error("Expected ImageBuffer thumbnails");
+                return current.cast<const ImageBuffer&>();
+            },columns,height,fit,id);
+        })
+        .def("range_slider",&UI::range_slider)
+        .def("list",[](UI& ui,const py::object& items,int count,const std::string& icon,
+                       int height,const std::string& key) {
+            // Do not cast the sequence to a vector. __getitem__ is allowed to
+            // produce a row lazily; Python exceptions cancel the whole frame.
+            return ui.list(count,[&](int index) {
+                py::object row=items[py::int_(index)];
+                visiong::TouchListRow value;
+                if (py::isinstance<py::tuple>(row) || py::isinstance<py::list>(row)) {
+                    const auto n=py::len(row);
+                    if (!n || n>3) throw py::value_error("Expected (label, detail, icon) or text");
+                    value.label=py::str(row[py::int_(0)]).cast<std::string>();
+                    if (n>1) value.detail=py::str(row[py::int_(1)]).cast<std::string>();
+                    if (n>2) value.icon=py::str(row[py::int_(2)]).cast<std::string>();
+                } else value.label=py::str(row).cast<std::string>();
+                return value;
+            },icon,height,key);
+        })
+        .def("present",&UI::present)
+        .def("present_cached",&UI::present_cached)
+        .def("stats",[](const UI& ui) {
+            const auto s = ui.stats();
+            py::dict d;
+            d["frames"] = s.frames;
+            d["rendered"] = s.rendered;
+            d["skipped"] = s.skipped;
+            d["partial"] = s.partial;
+            d["pixels"] = s.pixels;
+            d["glyphs"] = s.glyphs;
+            d["command_bytes"] = s.command_bytes;
+            d["cache_bytes"] = s.cache_bytes;
+            d["glyph_bytes"] = s.glyph_bytes;
+            d["render_us"] = s.render_us;
+            return d;
+        })
+        .def("configure",&UI::configure)
+        .def("columns",&UI::columns)
+        .def("section",&UI::section)
+        .def("badge",&UI::badge)
+        .def("metric",&UI::metric)
+        .def("gauge",&UI::gauge)
+        .def("chart",&UI::chart)
+        .def("item",&UI::item)
+        .def("tile",&UI::tile)
+        .def("stepper",&UI::stepper)
+        .def("swatches",&UI::swatches)
+        .def("nav",&UI::nav)
+        .def("joystick",&UI::joystick)
+        .def("picker",&UI::picker)
+        .def("confirm",&UI::confirm)
+        .def("cancel",&UI::cancel)
+        .def("row",&UI::row)
+        .def("at",&UI::at)
+        .def("label",&UI::label)
+        .def("button",&UI::button)
+        .def("field",&UI::field)
+        .def("keyboard",&UI::keyboard)
+        .def("toggle",&UI::toggle)
+        .def("slider",&UI::slider)
+        .def("tabs",&UI::tabs)
+        .def("progress",&UI::progress)
+        .def("toast",&UI::toast)
+        .def_property_readonly("back",&UI::back)
+        .def_property_readonly("action",&UI::action)
+        .def_property_readonly("scroll",&UI::scroll)
+        .def_property_readonly("held",&UI::held)
+        .def_property_readonly("swipe",&UI::swipe);
 }
 #endif

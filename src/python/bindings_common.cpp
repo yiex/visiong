@@ -2,35 +2,82 @@
 #include "internal/bindings_common.h"
 #include "visiong/core/BufferStateMachine.h"
 #include "core/internal/rga_utils.h"
+#include "core/internal/pixel_layout.h"
 #include "visiong/common/pixel_format.h"
 
-std::string get_image_buffer_compact_bytes(const ImageBuffer& img) {
-    if (!img.is_valid()) {
-        return std::string();
-    }
-    const void* src_ptr = img.get_data();
+py::bytes get_image_buffer_bytes(const ImageBuffer& img) {
+    if (!img.is_valid()) return py::bytes("");
     const int bpp = get_bpp_for_format(img.format);
-    const size_t compact_size = img.width * img.height * bpp / 8;
-    std::string user_data(compact_size, '\0');
-
+    const visiong::PixelLayout in(img.width, img.height, bpp, img.w_stride, img.h_stride, img.get_size());
+    const visiong::PixelLayout out(img.width, img.height, bpp, img.width, img.height, PY_SSIZE_T_MAX);
+    // Allocate the Python result just once. No intermediate string and no
+    // memset of a frame-sized temporary. Keep the allocation alive across GIL release.
+    const auto storage = img.retain_storage();
     visiong::bufstate::prepare_cpu_read(img);
-    if (visiong::is_yuv420sp_format(img.format)) {
-        copy_data_from_stride(user_data.data(), src_ptr, img.width, img.height, img.w_stride);
-        copy_data_from_stride(user_data.data() + static_cast<size_t>(img.width) * img.height,
-                static_cast<const unsigned char*>(src_ptr) + static_cast<size_t>(img.w_stride) * img.h_stride,
-                img.width, img.height / 2, img.w_stride);
-        return user_data;
+    PyObject* raw = PyBytes_FromStringAndSize(nullptr, static_cast<Py_ssize_t>(out.compact_bytes));
+    if (!raw) throw py::error_already_set();
+    auto bytes = py::reinterpret_steal<py::bytes>(raw);
+    auto* dest = PyBytes_AS_STRING(raw);
+    {
+        py::gil_scoped_release release;
+        visiong::copy_pixels(dest, out, storage.get(), in);
     }
-    copy_data_from_stride(user_data.data(), src_ptr,
-                          img.width * bpp / 8, img.height,
-                          img.w_stride * bpp / 8);
-
-    return user_data;
+    return bytes;
 }
 
-py::bytes get_image_buffer_bytes(const ImageBuffer& img) {
-    const std::string raw = get_image_buffer_compact_bytes(img);
-    return py::bytes(raw);
+// Retain the actual backing allocation, including a cached conversion or
+// frame lease. The Python ImageBuffer itself may change format during drawing.
+py::object image_storage_owner(const ImageBuffer& img) {
+    using Pin = std::shared_ptr<void>;
+    auto pin = std::make_unique<Pin>(img.retain_storage());
+    if (!pin->get() || !pin->use_count())
+        throw std::runtime_error("Cannot retain non-owning image storage");
+    py::capsule holder(pin.get(), [](void* ptr) { delete static_cast<Pin*>(ptr); });
+    pin.release();
+    return holder;
+}
+
+namespace {
+py::array readonly_u8(const py::object& owner, const unsigned char* data,
+                      std::vector<ssize_t> shape, std::vector<ssize_t> strides) {
+    py::array view(py::dtype::of<unsigned char>(), shape, strides, data, owner);
+    view.attr("setflags")(py::bool_(false));
+    return view;
+}
+}  // namespace
+
+py::array image_luma_view(const ImageBuffer& img) {
+    if (!img.is_valid() || (!visiong::is_yuv420sp_format(img.format) && img.format != kGray8))
+        throw py::value_error("luma_view requires GRAY8, NV12 or NV21");
+    const visiong::PixelLayout layout(img.width, img.height, 8, img.w_stride, img.h_stride, img.get_size());
+    visiong::bufstate::prepare_cpu_read(img);
+    auto owner = image_storage_owner(img);
+    return readonly_u8(owner, static_cast<const unsigned char*>(img.get_data()),
+                       {img.height, img.width}, {static_cast<ssize_t>(layout.pitch), 1});
+}
+
+py::array image_rgb565_view(const ImageBuffer& img) {
+    if (!img.is_valid() || img.format != RK_FMT_RGB565)
+        throw py::value_error("rgb565_view requires RGB565");
+    const visiong::PixelLayout layout(img.width, img.height, 16, img.w_stride, img.h_stride, img.get_size());
+    visiong::bufstate::prepare_cpu_read(img);
+    const std::vector<ssize_t> shape{img.height, img.width};
+    const std::vector<ssize_t> strides{static_cast<ssize_t>(layout.pitch), 2};
+    py::array view(py::dtype::of<uint16_t>(), shape, strides, img.get_data(), image_storage_owner(img));
+    view.attr("setflags")(py::bool_(false));
+    return view;
+}
+
+py::tuple image_yuv_planes(const ImageBuffer& img) {
+    if (!img.is_valid() || !visiong::is_yuv420sp_format(img.format))
+        throw py::value_error("yuv_planes requires NV12 or NV21");
+    const visiong::PixelLayout layout(img.width, img.height, 12, img.w_stride, img.h_stride, img.get_size());
+    visiong::bufstate::prepare_cpu_read(img);
+    auto owner = image_storage_owner(img);
+    const auto* data = static_cast<const unsigned char*>(img.get_data());
+    return py::make_tuple(readonly_u8(owner, data, {img.height, img.width}, {img.w_stride, 1}),
+                          readonly_u8(owner, data + layout.chroma_offset,
+                                      {img.height / 2, img.width / 2, 2}, {img.w_stride, 2, 1}));
 }
 
 py::array make_image_buffer_numpy_view(ImageBuffer& img) {
@@ -71,7 +118,7 @@ py::array make_image_buffer_numpy_view(ImageBuffer& img) {
         strides = { static_cast<ssize_t>(bgr_img.w_stride * 3), static_cast<ssize_t>(3), static_cast<ssize_t>(1) };
     }
 
-    py::object base = py::cast(&img, py::return_value_policy::reference);
+    py::object base = image_storage_owner(*storage);
     py::array arr(dtype,
                   shape,
                   strides,

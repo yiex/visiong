@@ -17,7 +17,7 @@ option(VISIONG_ENABLE_IVE "Build the IVE component." ON)
 option(VISIONG_ENABLE_NPU "Build the NPU component." ON)
 option(VISIONG_ENABLE_GUI "Build the GUI component." ON)
 
-set(VISIONG_VERSION "1.3.0" CACHE STRING "Public version string for the Python module and C++ library.")
+set(VISIONG_VERSION "1.3.1" CACHE STRING "Public version string for the Python module and C++ library.")
 set(VISIONG_ROOT "${CMAKE_CURRENT_SOURCE_DIR}")
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     add_compile_options(
@@ -384,8 +384,9 @@ set(VISIONG_MODULE_BASE_SRCS
     src/modules/DisplayRTSP.cpp
     src/modules/DisplaySPI.cpp
     src/modules/DisplayUDP.cpp
+    src/modules/DisplayUSB.cpp
     src/modules/internal/font_support.cpp
-    src/modules/internal/gui_render_utils.cpp
+    src/modules/internal/font_atlas.cpp
     src/modules/ISPController.cpp
     src/modules/Touch.cpp
     src/modules/internal/mpp_encoder_backend.cpp
@@ -395,14 +396,13 @@ set(VISIONG_MODULE_BASE_SRCS
 )
 
 set(VISIONG_MODULE_GUI_SRCS
-    src/modules/internal/gui_nuklear_style.cpp
     src/modules/internal/gui_command_renderer.cpp
-    src/modules/internal/gui_manager_input.cpp
-    src/modules/internal/gui_manager_widgets.cpp
-    src/modules/GUIManager.cpp
-    src/modules/GUIManagerApi.cpp
-    src/modules/GUIManagerBridge.cpp
-    src/modules/GUIManagerCompat.cpp
+    src/modules/internal/gui_touch_input.cpp
+    src/modules/internal/gui_touch_panel.cpp
+    src/modules/internal/gui_widgets.cpp
+    src/modules/internal/gui_vision.cpp
+    src/modules/internal/gui_controls.cpp
+    src/modules/TouchGUI.cpp
 )
 
 set(VISIONG_MODULE_IVE_SRCS
@@ -427,6 +427,7 @@ set(VISIONG_NPU_SRCS
     src/npu/KWS.cpp
     src/npu/LowLevelNPU.cpp
     src/npu/NPU.cpp
+    src/npu/NPUPipeline.cpp
     src/npu/NanoTrack.cpp
     src/npu/PPOCR.cpp
     src/npu/facenet.cpp
@@ -436,6 +437,8 @@ set(VISIONG_NPU_SRCS
     src/npu/yolo11.cpp
     src/npu/yolo11_pose.cpp
     src/npu/yolo11_seg.cpp
+    src/npu/yolo11_split.cpp
+    src/npu/Detection.cpp
     src/npu/yolo26.cpp
     src/npu/yolov5.cpp
     src/npu/internal/tracking/rknn_engine.cpp
@@ -443,7 +446,18 @@ set(VISIONG_NPU_SRCS
 )
 
 # Preserve threshold comparisons and finite checks. / 保持阈值边界比较与有限值检查的语义。
-set_source_files_properties(src/npu/yolo26.cpp PROPERTIES COMPILE_OPTIONS "-fno-fast-math")
+set_source_files_properties(src/npu/yolo26.cpp src/npu/yolo11_split.cpp src/npu/Detection.cpp PROPERTIES COMPILE_OPTIONS "-fno-fast-math")
+# Sensor-control input must reject NaN/Inf before any RKAIQ call. GCC can
+# constant-fold isfinite() to true under the global Release math flags.
+set_source_files_properties(src/modules/ISPController.cpp PROPERTIES COMPILE_OPTIONS "-fno-fast-math")
+# Layout values reach integer pixel coordinates. Reject NaN/Inf before casting.
+set_source_files_properties(${VISIONG_MODULE_GUI_SRCS} src/modules/internal/font_atlas.cpp PROPERTIES COMPILE_OPTIONS "-fno-fast-math")
+
+set_property(SOURCE src/modules/internal/gui_touch_panel.cpp src/modules/internal/gui_touch_input.cpp
+    src/modules/internal/gui_widgets.cpp src/modules/internal/gui_vision.cpp
+    src/modules/internal/gui_controls.cpp
+    src/modules/internal/gui_command_renderer.cpp src/modules/internal/font_atlas.cpp APPEND PROPERTY
+    COMPILE_OPTIONS "-fvisibility=hidden")
 
 set(VISIONG_PYTHON_BINDING_SRCS
     src/python/bind_audio.cpp
@@ -451,6 +465,7 @@ set(VISIONG_PYTHON_BINDING_SRCS
     src/python/bind_core_image.cpp
     src/python/bind_hw.cpp
     src/python/bind_io_npu_gui.cpp
+    src/python/bind_usb.cpp
     src/python/bind_pinmux.cpp
     src/python/bind_streaming.cpp
     src/python/bindings_common.cpp

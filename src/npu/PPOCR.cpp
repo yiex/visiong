@@ -3,11 +3,13 @@
 #include "npu/internal/npu_common.h"
 
 #include "visiong/core/ImageBuffer.h"
+#include "visiong/core/BufferStateMachine.h"
 #include "visiong/core/RgaHelper.h"
 #include "im2d.hpp"
 #include "core/internal/rga_utils.h"
 #include "common/internal/dma_alloc.h"
 #include "internal/rknn_model_utils.h"
+#include "internal/linear_sampling.h"
 #include "internal/yolo_common.h"
 #include "core/internal/logger.h"
 
@@ -17,6 +19,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <climits>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -97,14 +100,6 @@ float tensor_value_as_f32(const rknn_tensor_attr& attr, const void* data, int in
     }
 }
 
-std::vector<float> tensor_to_f32(const rknn_tensor_attr& attr, const void* data) {
-    std::vector<float> values(attr.n_elems, 0.0f);
-    for (uint32_t i = 0; i < attr.n_elems; ++i) {
-        values[i] = tensor_value_as_f32(attr, data, i);
-    }
-    return values;
-}
-
 std::array<cv::Point2f, 4> order_quad(std::array<cv::Point2f, 4> pts) {
     std::array<cv::Point2f, 4> ordered{};
 
@@ -168,7 +163,6 @@ std::tuple<int, int, int, int> quad_to_rect(const std::array<cv::Point2f, 4>& qu
 struct PreparedInputMat {
     cv::Mat mat;
     ImageBuffer converted_owner;
-    const ImageBuffer* source = nullptr;
 };
 
 PIXEL_FORMAT_E parse_model_input_format(const std::string& format) {
@@ -206,7 +200,6 @@ PreparedInputMat prepare_model_input_mat(const ImageBuffer& input, PIXEL_FORMAT_
                     const_cast<void*>(src->get_data()),
                     static_cast<size_t>(src->w_stride) * 3U);
     out.mat = wrapped(cv::Rect(0, 0, src->width, src->height));
-    out.source = src;
     return out;
 }
 
@@ -238,9 +231,13 @@ bool try_write_image_to_npu_input_rga(const ImageBuffer& src_img, rknn_app_conte
     const int w_stride = (input_attr.w_stride > 0) ? input_attr.w_stride : model_w;
     const int h_stride = (input_attr.h_stride > 0) ? input_attr.h_stride : model_h;
 
+    if (w_stride < model_w || h_stride < model_h ||
+        uint64_t(w_stride) * h_stride * 3 > ctx->input_mems[0]->size)
+        return false;
     try {
         std::unique_ptr<RgaDmaBuffer> src_dma;
         if (src_img.is_zero_copy() && src_img.get_dma_fd() >= 0) {
+            visiong::bufstate::prepare_device_read(src_img, visiong::bufstate::BufferOwner::RGA);
             src_dma = std::make_unique<RgaDmaBuffer>(src_img.get_dma_fd(),
                                                      const_cast<void*>(src_img.get_data()),
                                                      src_img.get_size(),
@@ -375,12 +372,77 @@ bool parse_hwc(const rknn_tensor_attr& attr, int* h, int* w, int* c) {
     return false;
 }
 
-float contour_score(const cv::Mat& prob, const std::vector<cv::Point>& contour) {
-    cv::Mat mask = cv::Mat::zeros(prob.rows, prob.cols, CV_8UC1);
-    std::vector<std::vector<cv::Point>> contours{contour};
-    cv::fillPoly(mask, contours, cv::Scalar(255));
-    return static_cast<float>(cv::mean(prob, mask)[0]);
-}
+// Build the detection mask directly from the first probability channel.
+// Byte tensors keep a dequantization table instead of a frame of floats.
+class DetectionMap {
+public:
+    DetectionMap(const rknn_tensor_attr& attr, const rknn_tensor_mem& mem,
+                 int w, int h, int channels, float threshold) {
+        const uint32_t element = (attr.type == RKNN_TENSOR_FLOAT32 ? 4u :
+                                  attr.type == RKNN_TENSOR_FLOAT16 ? 2u : 1u);
+        const uint64_t count = uint64_t(w) * h;
+        if (!mem.virt_addr || !attr.n_elems || count > attr.n_elems / unsigned(channels) ||
+            attr.n_elems > mem.size / element || attr.n_elems > INT_MAX)
+            throw std::runtime_error("Invalid PPOCR detection tensor extent");
+        const auto* src = static_cast<const uint8_t*>(mem.virt_addr);
+        const int step = attr.fmt == RKNN_TENSOR_NCHW ? 1 : channels;
+        mask.create(h, w, CV_8U);
+        auto* bits = mask.ptr<uint8_t>();
+        if (attr.type == RKNN_TENSOR_INT8 || attr.type == RKNN_TENSOR_UINT8) {
+            std::array<uint8_t, 256> pass;
+            for (unsigned b = 0; b < 256; ++b) {
+                uint8_t raw = static_cast<uint8_t>(b);
+                values_[b] = tensor_value_as_f32(attr, &raw, 0);
+                pass[b] = values_[b] > threshold ? 255 : 0;
+            }
+            if (step == 1) {
+                bytes_ = cv::Mat(h, w, CV_8U, mem.virt_addr);
+                for (size_t i = 0; i < count; ++i) bits[i] = pass[src[i]];
+            } else {
+                bytes_.create(h, w, CV_8U);
+                auto* compact = bytes_.ptr<uint8_t>();
+                for (size_t i = 0; i < count; ++i) {
+                    compact[i] = src[i * step];
+                    bits[i] = pass[compact[i]];
+                }
+            }
+        } else {
+            prob_.create(h, w, CV_32F);
+            auto* p = prob_.ptr<float>();
+            for (size_t i = 0; i < count; ++i) {
+                p[i] = tensor_value_as_f32(attr, src, static_cast<int>(i * step));
+                bits[i] = p[i] > threshold ? 255 : 0;
+            }
+        }
+    }
+
+    float score(const std::vector<cv::Point>& contour) const {
+        const auto rect = cv::boundingRect(contour);
+        cv::Mat local = cv::Mat::zeros(rect.size(), CV_8U);
+        const cv::Point* points = contour.data();
+        const int count = static_cast<int>(contour.size());
+        cv::fillPoly(local, &points, &count, 1, cv::Scalar(255), 8, 0, -rect.tl());
+        if (bytes_.empty()) return static_cast<float>(cv::mean(prob_(rect), local)[0]);
+        double sum = 0.0;
+        size_t n = 0;
+        for (int y = 0; y < rect.height; ++y) {
+            const auto* row = bytes_.ptr<uint8_t>(rect.y + y) + rect.x;
+            const auto* selected = local.ptr<uint8_t>(y);
+            for (int x = 0; x < rect.width; ++x) {
+                if (selected[x]) {
+                    sum += values_[row[x]];
+                    ++n;
+                }
+            }
+        }
+        return n ? static_cast<float>(sum / n) : 0.f;
+    }
+
+    cv::Mat mask;
+private:
+    cv::Mat bytes_, prob_;
+    std::array<float, 256> values_;
+};
 
 cv::RotatedRect expand_db_box(const cv::RotatedRect& box,
                               const std::vector<cv::Point>& contour,
@@ -404,8 +466,7 @@ cv::RotatedRect expand_db_box(const cv::RotatedRect& box,
     return cv::RotatedRect(box.center, expanded_size, box.angle);
 }
 
-std::vector<QuadBox> db_postprocess(const cv::Mat& prob,
-                                    float threshold,
+std::vector<QuadBox> db_postprocess(DetectionMap& map,
                                     float box_threshold,
                                     bool use_dilate,
                                     float unclip_ratio,
@@ -413,10 +474,7 @@ std::vector<QuadBox> db_postprocess(const cv::Mat& prob,
                                     float scale_y,
                                     int max_w,
                                     int max_h) {
-    cv::Mat bitmap;
-    cv::threshold(prob, bitmap, threshold, 255.0, cv::THRESH_BINARY);
-    bitmap.convertTo(bitmap, CV_8UC1);
-
+    cv::Mat& bitmap = map.mask;
     if (use_dilate) {
         const cv::Mat kernel = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(2, 2));
         cv::dilate(bitmap, bitmap, kernel);
@@ -436,7 +494,7 @@ std::vector<QuadBox> db_postprocess(const cv::Mat& prob,
             continue;
         }
 
-        const float score = contour_score(prob, contour);
+        const float score = map.score(contour);
         if (score < box_threshold) {
             continue;
         }
@@ -475,7 +533,18 @@ std::vector<QuadBox> db_postprocess(const cv::Mat& prob,
     return boxes;
 }
 
-cv::Mat crop_quad(const cv::Mat& rgb, const std::array<cv::Point2f, 4>& quad) {
+struct TextRegion {
+    cv::Size size;
+    cv::Mat transform, pixels;
+    bool vertical;
+    float ratio() const {
+        const auto w = vertical ? size.height : size.width;
+        const auto h = vertical ? size.width : size.height;
+        return static_cast<float>(w) / static_cast<float>(h);
+    }
+};
+
+TextRegion text_region(const std::array<cv::Point2f, 4>& quad) {
     const float width_a = std::hypot(quad[2].x - quad[3].x, quad[2].y - quad[3].y);
     const float width_b = std::hypot(quad[1].x - quad[0].x, quad[1].y - quad[0].y);
     const float height_a = std::hypot(quad[1].x - quad[2].x, quad[1].y - quad[2].y);
@@ -491,17 +560,8 @@ cv::Mat crop_quad(const cv::Mat& rgb, const std::array<cv::Point2f, 4>& quad) {
         cv::Point2f(0.0f, static_cast<float>(crop_h - 1)),
     };
 
-    cv::Mat transform = cv::getPerspectiveTransform(quad.data(), dst.data());
-    cv::Mat cropped;
-    cv::warpPerspective(rgb, cropped, transform, cv::Size(crop_w, crop_h), cv::INTER_LINEAR, cv::BORDER_REPLICATE);
-
-    if (!cropped.empty() && static_cast<float>(cropped.rows) >= static_cast<float>(cropped.cols) * 1.5f) {
-        cv::Mat rotated;
-        cv::transpose(cropped, rotated);
-        cv::flip(rotated, rotated, 0);
-        return rotated;
-    }
-    return cropped;
+    return {{crop_w,crop_h}, cv::getPerspectiveTransform(quad.data(), dst.data()), {},
+            static_cast<float>(crop_h) >= static_cast<float>(crop_w)*1.5f};
 }
 
 struct DecodeCandidate {
@@ -1158,20 +1218,26 @@ DecodedText decode_ctc_output(const rknn_tensor_attr& attr, const void* raw, con
     return (a.out.text.size() >= b.out.text.size()) ? a.out : b.out;
 }
 
-cv::Mat preprocess_rec_crop(const cv::Mat& crop, int target_w, int target_h) {
-    if (crop.empty()) {
-        return {};
+cv::Mat preprocess_rec_crop(const cv::Mat& image, TextRegion& region, int target_w, int target_h) {
+    if (target_w <= 0 || target_h <= 0) return {};
+    const int resized_w = clamp_int(static_cast<int>(std::ceil(target_h * region.ratio())), 1, target_w);
+    cv::Mat padded(target_h, target_w, CV_8UC3);
+    if (resized_w < target_w) padded.colRange(resized_w, target_w).setTo(cv::Scalar::all(0));
+    cv::Mat active = padded.colRange(0, resized_w);
+    if (region.pixels.empty()) {
+        if (!region.vertical && visiong::npu::sampling::sparse_warp(
+                image, region.transform, region.size, active)) return padded;
+
+        cv::warpPerspective(image, region.pixels, region.transform, region.size,
+                            cv::INTER_LINEAR, cv::BORDER_REPLICATE);
+        if (region.vertical) {
+            cv::Mat rotated;
+            cv::transpose(region.pixels, rotated);
+            cv::flip(rotated, rotated, 0);
+            region.pixels = rotated;
+        }
     }
-
-    const float ratio = static_cast<float>(crop.cols) / static_cast<float>(std::max(1, crop.rows));
-    int resized_w = static_cast<int>(std::ceil(target_h * ratio));
-    resized_w = clamp_int(resized_w, 1, target_w);
-
-    cv::Mat resized;
-    cv::resize(crop, resized, cv::Size(resized_w, target_h), 0.0, 0.0, cv::INTER_LINEAR);
-
-    cv::Mat padded(target_h, target_w, CV_8UC3, cv::Scalar(0, 0, 0));
-    resized.copyTo(padded(cv::Rect(0, 0, resized_w, target_h)));
+    cv::resize(region.pixels, active, active.size(), 0.0, 0.0, cv::INTER_LINEAR);
     return padded;
 }
 
@@ -1430,11 +1496,14 @@ std::vector<OCRResult> PPOCR::infer(const ImageBuffer& image) {
     }
 
     const auto t_det_begin = Clock::now();
-    bool det_input_ready = false;
-    if (prepared.source != nullptr) {
-        det_input_ready = try_write_image_to_npu_input_rga(*prepared.source, m_det_ctx.get());
-    }
+    // Derive the reference after returning the owner. A pointer into a
+    // returned struct would dangle when copy elision is disabled.
+    const auto& source = image.format == model_input_format ? image : prepared.converted_owner;
+    const auto* det_backend = std::getenv("VISIONG_PPOCR_DET");
+    const bool det_input_ready = !(det_backend && !std::strcmp(det_backend, "cpu")) &&
+                                 try_write_image_to_npu_input_rga(source, m_det_ctx.get());
     if (!det_input_ready) {
+        visiong::bufstate::prepare_cpu_read(source);
         write_mat_to_npu_input(model_input, m_det_ctx.get(), false);
     }
     if (visiong::npu::rknn::run_and_sync_outputs(m_det_ctx.get(), "PPOCR-DET") != 0) {
@@ -1455,23 +1524,12 @@ std::vector<OCRResult> PPOCR::infer(const ImageBuffer& image) {
     }
 
     const auto t_post_begin = Clock::now();
-    const void* det_raw = m_det_ctx->output_mems[0]->virt_addr;
-    std::vector<float> det_f32 = tensor_to_f32(det_attr, det_raw);
-
-    cv::Mat prob(out_h, out_w, CV_32FC1);
-    for (int y = 0; y < out_h; ++y) {
-        float* row = prob.ptr<float>(y);
-        for (int x = 0; x < out_w; ++x) {
-            const int idx = (y * out_w + x) * out_c;
-            row[x] = det_f32[idx];
-        }
-    }
+    DetectionMap map(det_attr, *m_det_ctx->output_mems[0], out_w, out_h, out_c, m_det_threshold);
 
     const float scale_x = static_cast<float>(model_input.cols) / static_cast<float>(out_w);
     const float scale_y = static_cast<float>(model_input.rows) / static_cast<float>(out_h);
 
-    const std::vector<QuadBox> boxes = db_postprocess(prob,
-                                                      m_det_threshold,
+    const std::vector<QuadBox> boxes = db_postprocess(map,
                                                       m_box_threshold,
                                                       m_use_dilate,
                                                       m_det_unclip_ratio,
@@ -1490,15 +1548,12 @@ std::vector<OCRResult> PPOCR::infer(const ImageBuffer& image) {
 
     std::vector<OCRResult> results;
     results.reserve(boxes.size());
+    if (!boxes.empty() && det_input_ready) visiong::bufstate::prepare_cpu_read(source);
 
     for (const auto& box : boxes) {
         const auto t_crop_begin = Clock::now();
-        cv::Mat crop = crop_quad(model_input, box.pts);
-        if (crop.empty()) {
-            continue;
-        }
-
-        const float crop_ratio = static_cast<float>(crop.cols) / static_cast<float>(std::max(1, crop.rows));
+        auto crop = text_region(box.pts);
+        const float crop_ratio = crop.ratio();
         rknn_app_context_t* selected_rec_ctx = m_rec_ctx.get();
         bool used_fast = false;
         if (has_fast_rec && crop_ratio <= m_rec_fast_max_ratio) {
@@ -1507,7 +1562,7 @@ std::vector<OCRResult> PPOCR::infer(const ImageBuffer& image) {
             ++fast_route_count;
         }
 
-        cv::Mat rec_input = preprocess_rec_crop(crop, selected_rec_ctx->model_width, selected_rec_ctx->model_height);
+        cv::Mat rec_input = preprocess_rec_crop(model_input, crop, selected_rec_ctx->model_width, selected_rec_ctx->model_height);
         if (rec_input.empty()) {
             continue;
         }
@@ -1534,7 +1589,7 @@ std::vector<OCRResult> PPOCR::infer(const ImageBuffer& image) {
             const bool should_fallback = m_rec_fast_enable_fallback &&
                                          (decoded.text.empty() || decoded.score < m_rec_fast_fallback_score_thresh);
             if (should_fallback) {
-                cv::Mat rec_main_input = preprocess_rec_crop(crop, m_rec_ctx->model_width, m_rec_ctx->model_height);
+                cv::Mat rec_main_input = preprocess_rec_crop(model_input, crop, m_rec_ctx->model_width, m_rec_ctx->model_height);
                 if (!rec_main_input.empty()) {
                     const auto t_rec_fb_begin = Clock::now();
                     write_mat_to_npu_input(rec_main_input, m_rec_ctx.get(), true);

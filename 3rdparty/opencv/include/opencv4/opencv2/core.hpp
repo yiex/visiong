@@ -1,3 +1,4 @@
+// VisionG maintains the documentation in this copy of the OpenCV header.
 /*M///////////////////////////////////////////////////////////////////////////////////////
 //
 //  IMPORTANT: READ BEFORE DOWNLOADING, COPYING, INSTALLING OR USING.
@@ -751,7 +752,6 @@ CV_EXPORTS_W double PSNR(InputArray src1, InputArray src2, double R=255.);
 /** @brief naive nearest neighbor finder
 
 see http://en.wikipedia.org/wiki/Nearest_neighbor_search
-@todo document
   */
 CV_EXPORTS_W void batchDistance(InputArray src1, InputArray src2,
                                 OutputArray dist, int dtype, OutputArray nidx,
@@ -2074,7 +2074,6 @@ the set of input vectors.
 @param flags operation flags as a combination of #CovarFlags
 @param ctype type of the matrixl; it equals 'CV_64F' by default.
 @sa PCA, mulTransposed, Mahalanobis
-@todo InputArrayOfArrays
 */
 CV_EXPORTS void calcCovarMatrix( const Mat* samples, int nsamples, Mat& covar, Mat& mean,
                                  int flags, int ctype = CV_64F);
@@ -2653,7 +2652,6 @@ Check @ref tutorial_introduction_to_pca "the corresponding tutorial" for more de
 
 /**
 @brief Linear Discriminant Analysis
-@todo document this class
 */
 class CV_EXPORTS LDA
 {
@@ -2848,15 +2846,12 @@ public:
       */
     void backSubst( InputArray rhs, OutputArray dst ) const;
 
-    /** @todo document */
     template<typename _Tp, int m, int n, int nm> static
     void compute( const Matx<_Tp, m, n>& a, Matx<_Tp, nm, 1>& w, Matx<_Tp, m, nm>& u, Matx<_Tp, n, nm>& vt );
 
-    /** @todo document */
     template<typename _Tp, int m, int n, int nm> static
     void compute( const Matx<_Tp, m, n>& a, Matx<_Tp, nm, 1>& w );
 
-    /** @todo document */
     template<typename _Tp, int m, int n, int nm, int nb> static
     void backSubst( const Matx<_Tp, nm, 1>& w, const Matx<_Tp, m, nm>& u, const Matx<_Tp, n, nm>& vt, const Matx<_Tp, m, nb>& rhs, Matx<_Tp, n, nb>& dst );
 
@@ -3030,7 +3025,6 @@ public:
 /** @brief Mersenne Twister random number generator
 
 Inspired by http://www.math.sci.hiroshima-u.ac.jp/~m-mat/MT/MT2002/CODES/mt19937ar.c
-@todo document
 */
 class CV_EXPORTS RNG_MT19937
 {
@@ -3128,7 +3122,6 @@ CV_EXPORTS_W double kmeans( InputArray data, int K, InputOutputArray bestLabels,
 
 /////////////////////////////// Formatted output of cv::Mat ///////////////////////////
 
-/** @todo document */
 class CV_EXPORTS Formatted
 {
 public:
@@ -3137,7 +3130,6 @@ public:
     virtual ~Formatted();
 };
 
-/** @todo document */
 class CV_EXPORTS Formatter
 {
 public:

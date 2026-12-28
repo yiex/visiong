@@ -1,3 +1,4 @@
+// VisionG maintains the documentation in this copy of the OpenCV header.
 // This file is part of OpenCV project.
 // It is subject to the license terms in the LICENSE file found in the top-level directory
 // of this distribution and at http://opencv.org/license.html.
@@ -42,7 +43,6 @@ Check usage example for details: samples/va_intel/va_intel_interop.cpp
 namespace ocl {
 using namespace cv::ocl;
 
-// TODO static functions in the Context class
 /** @brief Creates OpenCL context from VA.
 @param display    - VADisplay for which CL interop should be established.
 @param tryInterop - try to set up for interoperability, if true; set up for use slow copy if false.

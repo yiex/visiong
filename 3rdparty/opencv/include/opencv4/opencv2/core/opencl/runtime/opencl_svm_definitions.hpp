@@ -1,3 +1,4 @@
+// VisionG maintains the documentation in this copy of the OpenCV header.
 /* See LICENSE file in the root OpenCV directory */
 
 #ifndef OPENCV_CORE_OCL_RUNTIME_OPENCL_SVM_DEFINITIONS_HPP
@@ -15,7 +16,6 @@ typedef cl_bitfield cl_svm_mem_flags;
 typedef cl_uint     cl_kernel_exec_info;
 
 //
-// TODO Add real values after OpenCL 2.0 release
 //
 
 #ifndef CL_DEVICE_SVM_CAPABILITIES

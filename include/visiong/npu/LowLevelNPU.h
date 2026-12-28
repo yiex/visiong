@@ -78,7 +78,8 @@ public:
                          const std::string& color_order = "rgb",
                          bool keep_aspect = true,
                          int pad_value = 114,
-                         bool driver_convert = true);
+                         bool driver_convert = true,
+                         bool fast = false);
 
     void sync_input_to_device(int index);
     void sync_output_from_device(int index);
@@ -95,6 +96,15 @@ public:
     std::vector<float> output_float(int index,
                                     bool dequantize_if_needed = true,
                                     bool sync_from_device = true) const;
+
+    // Allocate once in the caller and copy/dequantize directly into that buffer.
+    // Sizes are bytes for raw tensors and element counts for float tensors.
+    size_t output_byte_count(int index, bool with_stride = false) const;
+    void copy_output_bytes(int index, void* data, size_t bytes,
+                           bool with_stride = false, bool sync_from_device = true) const;
+    size_t output_float_count(int index) const;
+    void copy_output_float(int index, float* data, size_t count,
+                           bool dequantize_if_needed = true, bool sync_from_device = true) const;
 
     int input_dma_fd(int index) const;
     int output_dma_fd(int index) const;

@@ -1,3 +1,4 @@
+// VisionG maintains the documentation in this copy of the OpenCV header.
 // This file is part of OpenCV project.
 // It is subject to the license terms in the LICENSE file found in the top-level directory
 // of this distribution and at http://opencv.org/license.html
@@ -424,7 +425,6 @@ inline v_float64x2 v_div(const v_float64x2& a, const v_float64x2& b)
 {
     return v_float64x2(vfdiv_vv_f64m1(a.val, b.val, 2));
 }
-// TODO: exp, log, sin, cos
 
 #define OPENCV_HAL_IMPL_RISCVV_BIN_FUNC(_Tpvec, func, intrin) \
 inline _Tpvec func(const _Tpvec& a, const _Tpvec& b) \
@@ -1191,7 +1191,6 @@ OPENCV_HAL_IMPL_RISCVV_INT_CMP_OP(v_uint16x8, u16m1, 16, 8, u_vv_)
 OPENCV_HAL_IMPL_RISCVV_INT_CMP_OP(v_uint32x4, u32m1, 32, 4, u_vv_)
 OPENCV_HAL_IMPL_RISCVV_INT_CMP_OP(v_uint64x2, u64m1, 64, 2, u_vv_)
 
-//TODO: ==
 inline v_float32x4 v_eq(const v_float32x4& a, const v_float32x4& b)
 {
     vbool32_t mask = vmfeq_vv_f32m1_b32(a.val, b.val, 4);
@@ -1235,7 +1234,6 @@ inline v_float32x4 v_not_nan(const v_float32x4& a)
     return v_float32x4(vreinterpret_v_i32m1_f32m1(res));
 }
 
-//TODO: ==
 inline v_float64x2 v_eq(const v_float64x2& a, const v_float64x2& b)
 {
     vbool64_t mask = vmfeq_vv_f64m1_b64(a.val, b.val, 2);

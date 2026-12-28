@@ -1,3 +1,4 @@
+// VisionG maintains the documentation in this copy of the OpenCV header.
 // This file is part of OpenCV project.
 // It is subject to the license terms in the LICENSE file found in the top-level directory
 // of this distribution and at http://opencv.org/license.html
@@ -317,7 +318,6 @@ VSX_IMPL_1RG(vec_udword2, vec_float4,  xvcvspuxds, vec_ctulo)
  * So we're not able to use inline asm and only use built-in functions that CLANG supports
  * and use __builtin_convertvector if clang missing any of vector conversions built-in functions
  *
- * todo: clang asm template bug is fixed, need to reconsider the current workarounds.
 */
 
 // convert vector helper
@@ -546,7 +546,7 @@ VSX_IMPL_OVERLOAD_Z2(vec_dword2,  vec_float4,  vec_ctsl)
 VSX_IMPL_OVERLOAD_Z2(vec_udword2, vec_double2, vec_ctul)
 VSX_IMPL_OVERLOAD_Z2(vec_udword2, vec_float4,  vec_ctul)
 
-// fixme: implement conversions of odd-numbered elements in a dirty way
+// Odd-numbered elements use a separate conversion sequence
 // since xlc doesn't support VSX registers operand in inline asm.
 #define VSX_IMPL_CONV_ODD_4_2(rt, rg, fnm, fn2) \
 VSX_FINLINE(rt) fnm(const rg& a) { return fn2(vec_sldw(a, a, 3)); }

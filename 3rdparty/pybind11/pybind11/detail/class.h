@@ -308,7 +308,6 @@ inline void traverse_offset_bases(void* valueptr, const detail::type_info* tinfo
 
 #ifdef Py_GIL_DISABLED
 inline void enable_try_inc_ref(PyObject* obj) {
-    // TODO: Replace with PyUnstable_Object_EnableTryIncRef when available.
     // See https://github.com/python/cpython/issues/128844
     if (_Py_IsImmortal(obj)) {
         return;

@@ -1,3 +1,4 @@
+// VisionG maintains the documentation in this copy of the OpenCV header.
 /*M///////////////////////////////////////////////////////////////////////////////////////
 //
 //  IMPORTANT: READ BEFORE DOWNLOADING, COPYING, INSTALLING OR USING.
@@ -517,7 +518,6 @@ CV_EXPORTS void render(const Arrays& arr, InputArray indices, int mode = POINTS,
 namespace ocl {
 using namespace cv::ocl;
 
-// TODO static functions in the Context class
 /** @brief Creates OpenCL context from GL.
 @return Returns reference to OpenCL Context
  */

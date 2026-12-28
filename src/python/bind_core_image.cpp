@@ -2,6 +2,7 @@
 #include "internal/bindings_common.h"
 #include "visiong/common/pixel_format.h"
 #include "visiong/core/BufferStateMachine.h"
+#include "core/internal/pixel_layout.h"
 #include <cstring>
 #include <memory>
 
@@ -180,12 +181,40 @@ ImageBuffer image_buffer_from_numpy_impl(py::array arr, const std::string& fmt, 
     }
 
     if (!copy) {
-        std::shared_ptr<void> keep_alive(new py::object(prepared), [](void* p) { delete static_cast<py::object*>(p); });
+        std::shared_ptr<void> keep_alive(new py::object(prepared), [](void* p) {
+            py::gil_scoped_acquire gil;
+            delete static_cast<py::object*>(p);
+        });
         return ImageBuffer(w, h, format, ptr, data_size, std::move(keep_alive));
     }
 
     std::vector<unsigned char> data(ptr, ptr + data_size);
     return ImageBuffer(w, h, format, std::move(data));
+}
+
+// pybind11 keeps buffer_info alive until bf_releasebuffer. Attach a
+// Py_buffer with its own storage pin so memoryview stays valid even if
+// the ImageBuffer switches backing allocation while the view exists.
+py::buffer_info pin_buffer(const ImageBuffer& img, py::buffer_info shape) {
+    auto owner = image_storage_owner(img);
+    auto view = std::make_unique<Py_buffer>();
+    if (PyBuffer_FillInfo(view.get(), owner.ptr(), shape.ptr, shape.size * shape.itemsize,
+                          1, PyBUF_STRIDES | PyBUF_FORMAT) != 0)
+        throw py::error_already_set();
+    try {
+        py::buffer_info result(view.get(), true);
+        view.release();
+        result.itemsize = shape.itemsize;
+        result.size = shape.size;
+        result.format = std::move(shape.format);
+        result.ndim = shape.ndim;
+        result.shape = std::move(shape.shape);
+        result.strides = std::move(shape.strides);
+        return result;
+    } catch (...) {
+        if (view) PyBuffer_Release(view.get());
+        throw;
+    }
 }
 
 }  // namespace
@@ -228,8 +257,8 @@ void bind_image_buffer(py::module_& m) {
                 const std::string descriptor = img.format == visiong::kS8C1Format ? py::format_descriptor<int8_t>::format() :
                         (img.format == visiong::kS16C1Format ? py::format_descriptor<int16_t>::format() :
                         (img.format == visiong::kU16C1Format ? py::format_descriptor<uint16_t>::format() : py::format_descriptor<uint64_t>::format()));
-                return py::buffer_info(img.get_data(), itemsize, descriptor, 2,
-                        {img.height, img.width}, {img.w_stride * itemsize, itemsize}, true);
+                return pin_buffer(img, py::buffer_info(img.get_data(), itemsize, descriptor, 2,
+                        {img.height, img.width}, {img.w_stride * itemsize, itemsize}, true));
             }
 
             switch (static_cast<int>(img.format)) {
@@ -254,7 +283,8 @@ void bind_image_buffer(py::module_& m) {
             }
             // Keep buffer-protocol exports read-only so np.asarray(img) cannot / 保持 缓冲区-protocol exports read-only so np.asarray(img) cannot
             // mutate storage without passing through explicit write boundaries.
-            return py::buffer_info(img.get_data(), sizeof(unsigned char), format_py, ndim, shape, strides, true);
+            return pin_buffer(img, py::buffer_info(img.get_data(), sizeof(unsigned char),
+                                                   format_py, ndim, shape, strides, true));
         })
         .def("__array__", [](ImageBuffer &img, py::object dtype, py::object copy) -> py::object {
             py::array arr = image_to_numpy_array(img, false);
@@ -276,6 +306,18 @@ void bind_image_buffer(py::module_& m) {
             if (!img.is_valid()) throw std::runtime_error("numpy_view: Invalid ImageBuffer.");
             return image_to_numpy_array(img, false);
         }, "Returns a read-only lifetime-pinned NumPy view over the current CPU-readable storage.")
+        .def("clear_chroma", &ImageBuffer::clear_chroma,
+             py::return_value_policy::reference_internal, py::call_guard<py::gil_scoped_release>(),
+             "Set U and V to neutral in place on NV12/NV21. Return the same image for drawing or encoding.")
+        .def("luma", &ImageBuffer::luma,
+             "Share the Y plane of a gray, NV12 or NV21 frame as a GRAY8 ImageBuffer. "
+             "Writes affect the original. Call copy() for independent pixels.")
+        .def("luma_view", &image_luma_view,
+             "Read-only (height, width) uint8 view of the GRAY8 or NV12/NV21 Y plane, without conversion.")
+        .def("rgb565_view", &image_rgb565_view,
+             "Read-only (height, width) native uint16 RGB565 words, red in bits 15:11.")
+        .def("yuv_planes", &image_yuv_planes,
+             "Read-only Y and interleaved chroma views in storage order (UV for NV12, VU for NV21).")
         .def_static("from_numpy", [](py::array arr, const std::string& fmt, bool copy) {
             return image_buffer_from_numpy_impl(arr, fmt, copy, false);
         }, "array"_a, "format"_a = "auto", "copy"_a = true, py::return_value_policy::move,
@@ -298,23 +340,22 @@ void bind_image_buffer(py::module_& m) {
             if (yuv && ((width & 1) || (height & 1))) {
                 throw std::runtime_error("from_bytes: YUV420 requires even width and height.");
             }
-            const size_t expected = static_cast<size_t>(width) * static_cast<size_t>(height) * bpp / 8;
-            const size_t available = static_cast<size_t>(info.size) * static_cast<size_t>(info.itemsize);
-            if (width <= 0 || height <= 0 || available != expected) {
-                throw std::runtime_error("from_bytes: buffer size must exactly match width * height * bytes_per_pixel.");
+            if (width < 1 || height < 1 || info.size < 0 || !info.view())
+                throw py::value_error("from_bytes: positive dimensions and a valid buffer required.");
+            const visiong::PixelLayout out(width, height, bpp, width, height, PY_SSIZE_T_MAX);
+            if (static_cast<size_t>(info.size) != out.compact_bytes)
+                throw std::runtime_error("from_bytes: buffer size must exactly match the image.");
+            if (!PyBuffer_IsContiguous(info.view(), 'C')) {
+                std::vector<unsigned char> compact(out.compact_bytes);
+                if (PyBuffer_ToContiguous(compact.data(), info.view(), info.size, 'C') < 0)
+                    throw py::error_already_set();
+                return ImageBuffer(width, height, pixel_format, std::move(compact));
             }
-            const unsigned char* src = static_cast<const unsigned char*>(info.ptr);
-            return ImageBuffer(width, height, pixel_format, std::vector<unsigned char>(src, src + expected));
+            const auto* src = static_cast<const unsigned char*>(info.ptr);
+            return ImageBuffer(width, height, pixel_format, std::vector<unsigned char>(src, src + out.compact_bytes));
         }, "data"_a, "width"_a, "height"_a, "format"_a, py::return_value_policy::move,
         "Creates a compact CPU-backed ImageBuffer from bytes-like data.")
-        .def_property_readonly("data", [](const ImageBuffer& img) {
-             std::string raw;
-             {
-                 py::gil_scoped_release release;
-                 raw = get_image_buffer_compact_bytes(img);
-             }
-             return py::bytes(raw);
-         },
+        .def_property_readonly("data", &get_image_buffer_bytes,
              "Raw bytes of the image (compact, no stride padding). Format depends on pixel format.")
         .def_readonly("width", &ImageBuffer::width)
         .def_readonly("height", &ImageBuffer::height)
@@ -323,6 +364,19 @@ void bind_image_buffer(py::module_& m) {
         })
         .def("is_valid", &ImageBuffer::is_valid,
              "Returns True if the buffer holds valid image data.")
+        .def_property_readonly("yuv_range", [](const ImageBuffer& img) -> py::object {
+            if (!visiong::is_yuv420sp_format(img.format)) return py::none();
+            return py::str(img.full_range_yuv() ? "full" : "limited");
+        }, "Effective conversion range of NV12/NV21 or None for other formats.")
+        .def("set_yuv_range", [](ImageBuffer& img, const std::string& range) {
+            if (range != "full" && range != "limited")
+                throw py::value_error("YUV range must be full or limited.");
+            img.set_yuv_full_range(range == "full");
+        }, "range"_a, "Change the input range descriptor without rewriting Y or UV.")
+        .def_property_readonly("is_dma", &ImageBuffer::is_dma,
+             "True if the image owns or retains DMA storage.")
+        .def("to_dma", &ImageBuffer::to_dma, py::call_guard<py::gil_scoped_release>(),
+             "Upload CPU pixels once into aligned DMA storage. Existing DMA images share their data.")
         .def("copy", &ImageBuffer::copy, 
          py::call_guard<py::gil_scoped_release>(),
          py::return_value_policy::move, 
@@ -376,6 +430,13 @@ void bind_image_buffer(py::module_& m) {
 	        }, py::call_guard<py::gil_scoped_release>(), py::return_value_policy::move,
 	        "Converts the image to GRAY8. Uses RGA for color images.")
 	        
+        .def("transform", [](const ImageBuffer& self, int w, int h, const std::string& fmt,
+                              std::tuple<int,int,int,int> roi, int rotation, bool fast) {
+                 return self.transform(w, h, fmt == "auto" ? self.format : visiong::parse_pixel_format(fmt),
+                                       roi, rotation, fast);
+             }, "width"_a, "height"_a, "format"_a = "auto", "roi"_a = std::make_tuple(0,0,0,0),
+             "rotation"_a = 0, "fast"_a = false, py::call_guard<py::gil_scoped_release>(), py::return_value_policy::move,
+             "RGA crop, scale, rotate and convert. fast=True allows one-pass YUV scaling and color conversion.")
 	        .def("resize", [](const ImageBuffer& self, int w, int h) {
 	            return self.resize(w, h);
 	        }, "new_width"_a, "new_height"_a, py::call_guard<py::gil_scoped_release>(), py::return_value_policy::move,

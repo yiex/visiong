@@ -103,6 +103,1196 @@ for _name in dir(_mod):
     globals()[_name] = getattr(_mod, _name)
 
 
+_CLOCK_PROGRAM = "/usr/sbin/vg-npu"
+
+
+def _clock_run(command, *args, on_progress=None, min_mhz=297):
+    """Only the matching firmware can open an exclusive clock session."""
+    import json
+    import subprocess
+    if on_progress is not None and not callable(on_progress):
+        raise TypeError("on_progress must be a callable")
+    if not os.access(_CLOCK_PROGRAM, os.X_OK):
+        raise RuntimeError("NPU testing needs the VisionG clock-enabled RV1106 firmware")
+    cmd = [_CLOCK_PROGRAM, command, "--parent", str(os.getpid()), *args]
+    samples, report, error = [], None, ""
+    with subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, close_fds=True) as child:
+        try:
+            for line in child.stdout:
+                if not line.startswith(b"@VG "):
+                    continue
+                data = json.loads(line[4:])
+                event = data["event"]
+                if event == "error":
+                    error = data["error"]
+                elif event == "result":
+                    report = data
+                else:
+                    if event == "sample":
+                        samples.append(data)
+                    if on_progress is not None:
+                        on_progress(dict(data))
+            rc = child.wait()
+        except BaseException:
+            if child.poll() is None:
+                child.kill()
+            raise
+    if rc or not report:
+        hints = {
+            "npu_busy": "close NPU models and stop other inference scripts first",
+            "thermal_limit": "allow the board to cool and check its cooling and supply",
+            "unsupported_kernel": "install the matching VisionG firmware including the kernel",
+            "temperature_unavailable": "cannot read the SoC temperature",
+            "permission_denied": "clock changes require administrator privileges",
+            "model_file": "check the optional .rknn path and size (up to 32 MiB)",
+            "reference_mismatch": "the low-rate reference did not match the known test vectors",
+            "reference_failed": "the low-rate reference is unstable",
+            "profile_unavailable": "no unique chip serial or writable system partition",
+            "no_stable_rate": "no measured point in this range passed. Inspect npu_clock(scan=True)",
+            "frequency_drift": "allow the board to cool and recheck the measured frequency",
+            "model_layout": "use a deterministic single-input RKNN model",
+            "tensor_layout": "expected 8-bit input and up to 3 MiB per tensor",
+            "cma_allocation": "close other accelerator workloads to release CMA",
+        }
+        reason = error or ("interrupted or timed out" if rc < 0 else "missing result")
+        raise RuntimeError("NPU clock " + reason + (". " + hints[error] if error in hints else ""))
+    report.pop("event")
+    if command == "test":
+        report["samples"] = samples
+        passed, rejected = {}, {}
+        for s in samples:
+            rate = s["mhz"]
+            if s["error"]:
+                rejected[rate] = s["error"]
+            elif s["phase"] in ("reference", "scan") and rate >= min_mhz:
+                # The project workload follows, and takes precedence over, the probe.
+                passed[rate] = (s["median_us"], s["p95_us"], rate)
+        report["ranked_mhz"] = sorted((r for r in passed if r not in rejected), key=passed.get)
+        report["rejected"] = rejected
+    return report
+
+
+def npu_clock(*, scan=False):
+    """Return current_mhz, saved_mhz, supported rates_mhz and temp_c on this device.
+
+    Older kernels are read-only. An empty rates_mhz means tuning is unavailable.
+    """
+    if not isinstance(scan, bool):
+        raise TypeError("scan must be a boolean")
+    if os.access(_CLOCK_PROGRAM, os.X_OK):
+        return _clock_run("scan" if scan else "status")
+    if scan:
+        raise RuntimeError("NPU clock scan requires matching firmware")
+    hz = 0
+    try:
+        with open("/proc/rknpu/freq", "r") as f:
+            hz = int(f.read())
+    except (OSError, ValueError):
+        pass
+    return dict(current_mhz=hz / 1000000, saved_mhz=0, default_mhz=None, rates_mhz=[],
+                pending=False, temp_c=None)
+
+
+def tune_npu(model=None, *, save=False, apply=False, seconds=8, max_temp=70,
+             min_mhz=297, max_mhz=700, step_mhz=0, on_progress=None):
+    """Find the fastest verified clock while the NPU is idle. Return a report dict.
+
+    By default restore the starting frequency. apply=True keeps the result until
+    reboot. save=True also records it for this chip. Optional model adds an INT8
+    .rknn workload to the built-in test. seconds sets each scan duration. The
+    final check runs at least twice as long, at least 60 s when saving.
+    step_mhz=0 checks every distinct oscillator point in [min_mhz, max_mhz].
+    ranked_mhz lists the passing scan by latency. Only mhz passed the final test.
+    """
+    if not isinstance(save, bool) or not isinstance(apply, bool):
+        raise TypeError("save and apply must be booleans")
+    args = []
+    for flag, value, low, high in (("seconds", seconds, 8 if save else 1, 1800),
+                                    ("min_mhz", min_mhz, 297, 700),
+                                    ("max_mhz", max_mhz, 297, 700),
+                                    ("step_mhz", step_mhz, 0, 200),
+                                    ("max_temp", max_temp, 30, 70)):
+        if type(value) is not int or not low <= value <= high:
+            raise ValueError(f"{flag} must be an integer from {low} to {high}")
+        args.extend(("--" + flag.replace("_", "-"), str(value)))
+    if min_mhz > max_mhz:
+        raise ValueError("min_mhz must not exceed max_mhz")
+    if model is not None:
+        args.extend(("--model", os.path.abspath(os.fspath(model))))
+    if save:
+        args.append("--save")
+    elif apply:
+        args.append("--apply")
+    return _clock_run("test", *args, on_progress=on_progress, min_mhz=min_mhz)
+
+
+def reset_npu():
+    """Clear this chip's saved profile and return to the firmware default while idle."""
+    return _clock_run("reset")
+
+
+if hasattr(_mod, "NpuClock"):
+    class NpuClock(_mod.NpuClock):
+        """Clock readback and repeatability testing for the VisionG RV1106."""
+        test = staticmethod(tune_npu)
+        reset = staticmethod(reset_npu)
+        info = staticmethod(npu_clock)
+
+
+if hasattr(_mod, "_media_receive"):
+    class Media:
+        """Read a finite image or a timestamped video from VigIDE.
+
+        with vg.Media() as source, vg.Display() as display:
+            for frame in source:
+                display.display(frame)
+
+        Omit dimensions to use the host's output size. Each iteration receives
+        the next requested frame, even when inference is slower than playback.
+        """
+        _owner = threading.Lock()
+        _formats = {
+            "yuv": 1, "nv12": 1, "yuv420": 1, "yuv420sp": 1,
+            "nv21": 2, "yuv420sp_vu": 2, "bgr": 3, "bgr888": 3,
+            "rgb": 4, "rgb888": 4, "gray": 5, "gray8": 5, "rgb565": 6,
+        }
+
+        @staticmethod
+        def available():
+            return sys._xoptions.get("visiong_input") == "4"
+
+        def __init__(self, width=0, height=0, format="yuv"):
+            self._fd = -1
+            self._busy = threading.Lock()
+            self._open(width, height, format)
+
+        def _open(self, w, h, fmt):
+            if not self.available():
+                raise RuntimeError("Select an image or video and run with VigIDE media input")
+            if self._fd >= 0:
+                raise RuntimeError("Media source is already open")
+            code = self._formats.get(str(fmt).lower())
+            if not code:
+                raise ValueError("Choose yuv, nv21, bgr, rgb, gray or rgb565")
+            if not isinstance(w, int) or not isinstance(h, int) or ((w or h) and (
+                    w < 2 or h < 2 or w > 4096 or h > 4096 or w*h > 2073600 or
+                    (code <= 2 and (w | h) & 1))):
+                raise ValueError("Invalid dimensions. NV12/NV21 require even sizes, up to 2073600 pixels")
+            if not self._owner.acquire(False):
+                raise RuntimeError("Only one VigIDE input stream can be open at a time")
+            try:
+                os.set_inheritable(4, False)
+                self._fd = os.dup(4)
+            except BaseException:
+                self._owner.release()
+                raise
+            self._fmt = code
+            self.format = ("yuv", "nv21", "bgr", "rgb", "gray", "rgb565")[code-1]
+            self._request = w, h
+            self.target_width = self.actual_width = w
+            self.target_height = self.actual_height = h
+            self.index = -1
+            self.timestamp_us = self._received = 0
+            self._eof = False
+
+        @property
+        def timestamp_ms(self):
+            return self.timestamp_us / 1000
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            if not self._busy.acquire(False):
+                raise RuntimeError("A frame read is already in progress")
+            try:
+                if self._fd < 0 or self._eof:
+                    raise StopIteration
+                result = _mod._media_receive(self._fd, *self._request, self._fmt)
+                if result is None:
+                    self._eof = True
+                    raise StopIteration
+                image, self.index, self.timestamp_us = result
+                self.target_width = self.actual_width = image.width
+                self.target_height = self.actual_height = image.height
+                self._received += 1
+                return image
+            finally:
+                self._busy.release()
+
+        def snapshot(self):
+            """Return one frame or raise StopIteration at the end of the clip."""
+            return next(self)
+
+        snapshot_latest = snapshot
+
+        def capture_info(self):
+            return dict(source="vigide", sequence=self.index, timestamp_us=self.timestamp_us,
+                        dequeued=self._received, capture_format=self.format,
+                        sensor_width=self.actual_width, sensor_height=self.actual_height,
+                        crop_backend="host", yuv_range="limited" if self._fmt <= 2 else None)
+
+        def is_initialized(self):
+            return self._fd >= 0 and not self._eof
+
+        def get_capture_width(self):
+            return self.actual_width
+
+        def get_capture_height(self):
+            return self.actual_height
+
+        def release(self):
+            if getattr(self, "_fd", -1) >= 0:
+                with self._busy:
+                    if self._fd >= 0:
+                        os.close(self._fd)
+                        self._fd = -1
+                        self._owner.release()
+
+        close = release
+        __del__ = release
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            self.release()
+
+    if Media.available():
+        class Camera(Media):
+            """Camera-compatible input for a VigIDE media run only.
+
+            This stream has one output. Camera warm-up has no effect. A normal
+            camera loop exits cleanly when the host sends end of input.
+            """
+            def __init__(self, target_width=None, target_height=None, format="yuv", *args, **kw):
+                self._fd = -1
+                self._busy = threading.Lock()
+                self._eof = True
+                if target_width is not None or target_height is not None:
+                    self.init(target_width, target_height, format, *args, **kw)
+
+            def init(self, target_width, target_height, format="yuv", hdr=False, crop_mode="auto",
+                     isp_path="auto", sensor_mode="auto", isp_roi=None, sub_size=None, sensor_origin=None):
+                if sub_size is not None:
+                    raise ValueError("VigIDE media input supports one stream")
+                self._open(target_width, target_height, format)
+                self.isp_path, self.sensor_mode = "host", "media"
+                self.hdr_enabled, self.crop_mode = False, "host"
+                self.device_path = "vigide"
+                return True
+
+            def snapshot(self):
+                try:
+                    return next(self)
+                except StopIteration:
+                    raise SystemExit(0) from None
+
+            snapshot_latest = snapshot
+
+            def skip(self, num_frames=10):
+                """Host frames need no exposure warmup. Keep the first frame."""
+
+            def has_sub(self):
+                return False
+
+
+if hasattr(_mod, "_TouchGUI"):
+    from contextlib import contextmanager as _contextmanager
+
+    import builtins as _builtins
+    from collections import deque as _deque
+    from itertools import islice as _islice
+
+    def _gui_rgb(color):
+        if isinstance(color, str) and re.fullmatch(r"#[\da-fA-F]{6}", color):
+            return int(color[1:], 16)
+        if type(color) is int and 0 <= color <= 0xffffff:
+            return color
+        if (isinstance(color, (list, tuple)) and len(color) == 3 and
+                all(type(c) is int and 0 <= c <= 255 for c in color)):
+            return (color[0] << 16) | (color[1] << 8) | color[2]
+        raise ValueError("Expected #RRGGBB, (r, g, b) or 0xRRGGBB")
+
+    def _gui_choices(items, low, high):
+        if isinstance(items, (str, bytes)):
+            raise TypeError("Pass a sequence of choices")
+        names = tuple(map(str, _islice(items, high + 1)))
+        if not low <= len(names) <= high:
+            raise ValueError(f"Expected {low}..{high} choices")
+        return names
+
+    class _TouchPopup:
+        """Deliver a selection or confirmation once, to the same control on the same page."""
+        def __init__(self, name, page, title, options=None, current=0, message="", danger=False):
+            self.name, self.page, self.title = name, page, title
+            self.options, self.current, self.offset = options, current, -1
+            self.message, self.danger = message, danger
+            self.choice = None
+
+        def render(self, panel):
+            if self.options is not None:
+                result, self.offset = panel.picker(self.title, self.options, self.current, self.offset)
+                if result == -2:
+                    return False
+                if result >= 0:
+                    self.choice = result
+            else:
+                result = panel.confirm(self.title, self.message, "确认", "取消", self.danger)
+                if result < 0:
+                    return False
+                if result > 0:
+                    self.choice = True
+            return True
+
+    class _TouchEditor:
+        """One pending edit. Nothing changes in the calling script until OK."""
+        def __init__(self, name, text):
+            self.name = name
+            self.text = text
+            self.selected = bool(text)
+            self.layout = 1    # letters, caps, symbols
+            self.done = False
+
+        def result(self):
+            if self.decimals is None:
+                return self.text if len(self.text) <= self.limit else None
+            try:
+                value = float(self.text) if self.decimals else int(self.text)
+            except ValueError:
+                return None
+            if not _math.isfinite(value) or abs(value) >= 1e12:
+                return None
+            if self.low is not None and value < self.low or self.high is not None and value > self.high:
+                return None
+            if len(self.text.partition(".")[2]) > self.decimals:
+                return None
+            return value
+
+        def render(self, panel):
+            numeric = self.decimals is not None
+            negative = self.low is None or self.low < 0
+            event = panel.keyboard(self.hint, self.text, 0 if numeric else self.layout,
+                                   self.selected, self.result() is not None,
+                                   negative, bool(self.decimals))
+            if not event:
+                return True
+            if event == "@drop":
+                return False
+            if event == "@ok":
+                self.done = True
+            elif event == "@shift":
+                self.layout = 1 if self.layout == 2 else 2
+            elif event == "@sym":
+                self.layout = 1 if self.layout == 3 else 3
+            elif event in ("@del", "@clear"):
+                self.text = "" if self.selected or event == "@clear" else self.text[:-1]
+                self.selected = False
+            else:
+                text = "" if self.selected else self.text
+                self.selected = False
+                if numeric:
+                    if event == "-":
+                        self.text = text[1:] if text.startswith("-") else "-" + text
+                        return True
+                    if "." in text:
+                        if event == "." or len(text.partition(".")[2]) >= self.decimals:
+                            return True
+                    if event == "." and text in ("", "-"):
+                        text += "0"
+                if len(text) < self.limit:
+                    self.text = text + event
+            return True
+
+    class GUI:
+        """Touch controls with automatic layout and state scoped to each page.
+
+        ui = GUI(touch=Touch())
+        with ui.frame(image, title="Camera"):
+            ui.slider("Brightness", max=255, default=128, on_change=cam.set_brightness)
+            if ui.button("Photo", icon="camera", primary=True):
+                ui.toast("Ready")
+        """
+
+        def __init__(self, width=320, height=240, font=None, predefine_chars=None, *,
+                     touch=None, theme="dark", accent=None, radius=11, margin=10, gap=4,
+                     scale=0, font_size=0, cache=True, state_limit=256):
+            if type(state_limit) is not int or not 1 <= state_limit <= 16384:
+                raise ValueError("state_limit must be an integer in 1..16384")
+            self._native = _mod._TouchGUI(width, height, font or "", predefine_chars or "", font_size)
+            self.width, self.height = width, height
+            self.touch = touch
+            self._output = self._blank = self._screen_size = None
+            self._period = self._last_frame = 0
+            self._panel = None
+            self._page = ""
+            # Seed values and explicit changes share one bounded budget. Scanning a
+            # long page must never evict edits just to record untouched defaults.
+            self._values = {}
+            self._edits = {}
+            self._state_limit = state_limit
+            self._evictions = 0
+            self._seen = set()
+            self._fetching = False
+            self._editor = None
+            self._toast_until = 0
+            self._cache = bool(cache)
+            self._sent = self._last_send = 0
+            self._queued_blank = False
+            self._series = {}
+            self._style = dict(theme="dark", accent=-1, radius=11, margin=10, gap=4, scale=0)
+            self.configure(theme=theme, accent=accent, radius=radius, margin=margin, gap=gap, scale=scale)
+
+        @classmethod
+        @_contextmanager
+        def screen(cls, width=320, height=240, *, preview=None, touch=None, fps=60, **options):
+            """Open a touch screen and present each frame automatically.
+
+            VigIDE USB or SSH uses preview and simulated touch. Standalone
+            uses DisplayFB and tries FT6336U, then GT911. Pass a Touch for a
+            custom controller, or touch=False for a display-only application.
+            Only devices opened by this helper are released on exit.
+            """
+            from contextlib import ExitStack
+            if preview is None:
+                override = os.getenv("VISIONG_GUI_PREVIEW")
+                preview = override == "1" if override is not None else (
+                    ("DisplayUSB" in globals() and DisplayUSB.available()) or
+                    any(os.getenv(k) for k in ("VIGIDE_DISPLAYUDP_IP", "VISIONG_DISPLAYUDP_IP",
+                                               "SSH_CLIENT", "SSH_CONNECTION"))
+                )
+            if not _math.isfinite(fps) or fps < 0:
+                raise ValueError("fps must be nonnegative")
+            with ExitStack() as stack:
+                output = Display(latest=True) if preview else DisplayFB()
+                stack.callback(output.release)
+                if touch is False:
+                    touch = ()
+                elif touch is None:
+                    if preview:
+                        # USB touch events arrive on the board's loopback address.
+                        local = "DisplayUSB" in globals() and DisplayUSB.available()
+                        endpoint = "bind=127.0.0.1" if local else "bind=0.0.0.0"
+                        touch = Touch("fake", endpoint)
+                    else:
+                        w, h = output.screen_width, output.screen_height
+                        try:
+                            touch = Touch("FT6336U", "/dev/i2c-3", h, w, 270)
+                        except RuntimeError:
+                            try:
+                                touch = Touch("GT911", "/dev/i2c-3", w, h, 0)
+                            except RuntimeError:
+                                print("[GUI] No touch panel on /dev/i2c-3, running display only.")
+                                touch = ()
+                    if isinstance(touch, Touch):
+                        stack.callback(touch.release)
+                ui = cls(width, height, touch=touch, **options)
+                if not preview:
+                    ui._screen_size = (output.screen_width, output.screen_height)
+                ui._output, ui._period = output, 1 / fps if fps else 0
+                try:
+                    yield ui
+                finally:
+                    ui._output = ui._blank = ui._screen_size = None
+                    ui._period = 0
+
+        def configure(self, **options):
+            """Change theme, accent, radius, margin, gap or scale. During a frame, apply next frame."""
+            config = dict(self._style)
+            for name, value in options.items():
+                if name not in config:
+                    raise TypeError("Unknown GUI setting " + name)
+                if name == "accent":
+                    value = -1 if value is None else _gui_rgb(value)
+                elif name == "theme":
+                    if value not in ("dark", "light", "ocean", "plum", "sand"):
+                        raise ValueError("Choose dark, light, ocean, plum or sand")
+                elif name == "scale":
+                    if value != 0 and not .65 <= value <= 2.5:
+                        raise ValueError("Expected scale 0 (auto) or 0.65..2.5")
+                elif type(value) is not int or not 0 <= value <= {"radius":32, "margin":48, "gap":24}[name]:
+                    raise ValueError("Invalid GUI setting " + name)
+                config[name] = value
+            if self._panel is None:
+                self._apply_style(config)
+            self._style = config
+            self._pending_style = self._panel is not None
+
+        def set_theme(self, theme):
+            """Set dark, light, ocean, plum or sand, keeping the custom accent."""
+            self.configure(theme=theme)
+
+        def stats(self):
+            """Frame totals, last damage area and render duration, glyph and command cache sizes."""
+            return dict(self._native.stats(), sent=self._sent, histories=len(self._series),
+                        states=len(self._values) + len(self._edits),
+                        edits=len(self._edits), state_evictions=self._evictions)
+
+        def _apply_style(self, config):
+            self._native.configure(config["theme"], config["accent"], config["radius"],
+                                   config["margin"], config["gap"], config["scale"])
+
+        @_contextmanager
+        def frame(self, image=None, touch=None, *, title="", back=False, action="", overlay=False,
+                  page=None, dt=0):
+            """Draw one page. Pass a Touch, a point (x,y), a list of contacts, or [] to lift.
+
+            Read back, action and swipe inside the block. The page name namespaces
+            remembered values and restores its previous scroll offset. Optional dt
+            (seconds) is for replayed contacts. A title is used as the default page.
+            """
+            if self._panel is not None:
+                raise RuntimeError("Cannot nest GUI frames")
+            if self._period:
+                delay = self._period - (time.monotonic() - self._last_frame)
+                if delay > 0:
+                    time.sleep(delay)
+                self._last_frame = time.monotonic()
+            owned = image is None and not overlay
+            if image is None:
+                if self._blank is None or overlay:
+                    self._blank = ImageBuffer.create(self.width, self.height, "bgr")
+                image = self._blank
+            if not image.is_valid() or image.width != self.width or image.height != self.height:
+                raise ValueError("Frame image must match the GUI size")
+            if self._pending_style:
+                self._apply_style(self._style)
+                self._pending_style = False
+            if touch is None:
+                touch = self.touch
+            if touch is None or touch is False:
+                touch = ()
+            if isinstance(touch, (tuple, list)) and len(touch) == 2 and not isinstance(touch[0], (tuple, list)):
+                touch = (touch,)
+            self._page = str(title if page is None else page)
+            self._seen.clear()
+            if self._editor is not None and self._editor.page != self._page:
+                self._editor = None
+            self._native.begin(touch, dt, *(self._screen_size or (0, 0)), self._page, str(title),
+                               str(action), back, overlay, self._editor is not None)
+            self._panel = self._native
+            try:
+                yield self
+                if self._editor is not None:
+                    if self._editor.name not in self._seen or not self._editor.render(self._panel):
+                        self._editor = None
+                elif self._toast_until > time.monotonic():
+                    self._panel.toast(self._toast_message)
+                # We own a single recycled canvas. Let the previous USB encoder
+                # finish reading that DMA buffer before touching any pixels.
+                if self._queued_blank:
+                    if self._output is not None and not self._output.flush():
+                        raise RuntimeError("Timed out waiting for GUI preview")
+                    self._queued_blank = False
+                if owned and self._cache:
+                    changed = self._native.present_cached(image)
+                else:
+                    self._native.present(image)
+                    changed = True
+                if self._output is not None:
+                    preview = self._screen_size is None
+                    if changed or (preview and time.monotonic() - self._last_send >= .5):
+                        if self._output.display(image) is False:
+                            raise RuntimeError("Failed to present GUI frame")
+                        self._queued_blank = preview and owned and getattr(self._output, "_queue", False)
+                        self._sent += 1
+                        self._last_send = time.monotonic()
+            except BaseException:
+                self._editor = None
+                self._native.cancel()
+                raise
+            finally:
+                self._panel = None
+
+        def _control(self, rect=None):
+            if self._fetching:
+                raise RuntimeError("Cannot draw from a list/gallery provider")
+            p = self._panel
+            if p is None:
+                raise RuntimeError("Use this control inside 'with ui.frame(image):'")
+            if rect is not None:
+                p.at(*rect)
+            return p
+
+        def _state(self, kind, label, key, value, default):
+            self._control()
+            name = kind + "/" + str(label if key is None else key)
+            if name in self._seen:
+                raise ValueError("Duplicate control " + name + ". Supply a distinct key")
+            self._seen.add(name)
+            if value is None:
+                token = self._page, name
+                value = self._edits[token] if token in self._edits else self._values.get(token, default)
+            return name, value
+
+        def _commit(self, name, before, after, on_change):
+            if before != after and on_change is not None:
+                on_change(after)
+            key = self._page, name
+            if before != after:
+                self._values.pop(key, None)
+                self._edits.pop(key, None)
+                if len(self._edits) + len(self._values) >= self._state_limit:
+                    if self._values:
+                        del self._values[next(iter(self._values))]
+                    else:
+                        del self._edits[next(iter(self._edits))]
+                        self._evictions += 1
+                self._edits[key] = after
+            elif key in self._edits:
+                self._edits[key] = after
+            elif key in self._values or len(self._values) + len(self._edits) < self._state_limit:
+                self._values[key] = after
+            elif self._values:
+                oldest = next(iter(self._values))
+                if oldest[0] != self._page:
+                    del self._values[oldest]
+                    self._values[key] = after
+            return after
+
+        @property
+        def back(self):
+            """True on release of the optional top-left back button."""
+            return self._control().back
+
+        @property
+        def action(self):
+            """True on release of the optional top-right action button."""
+            return self._control().action
+
+        @property
+        def swipe(self):
+            """'left' or 'right' on a completed swipe. Empty for a tap, scroll or slider drag."""
+            return self._control().swipe
+
+        @property
+        def long_pressed(self):
+            """One-shot hold event for the last control."""
+            return self._control().held
+
+        @property
+        def scroll_y(self):
+            return self._control().scroll
+
+        def row(self, columns=1, height=0):
+            """Place the next N controls side by side. Return to one column automatically."""
+            if isinstance(columns, int):
+                self._control().row(columns, height)
+            else:
+                self._control().columns(tuple(_islice(columns, 65)), height)
+
+        def reset(self, page=None):
+            """Reset remembered controls on one page to their defaults."""
+            target = self._page if page is None else str(page)
+            if self._editor is not None and self._editor.page == target:
+                self._editor = None
+            self._native.reset_scroll(target)
+            for mapping in (self._values, self._edits, self._series):
+                for key in tuple(mapping):
+                    if key[0] == target:
+                        del mapping[key]
+
+        def label(self, text, align="left", *, muted=False, rect=None):
+            self._control(rect).label(str(text), align, muted)
+
+        def button(self, label="", *, icon="", primary=False, enabled=True, style="normal",
+                   rect=None, key=None, confirm=None):
+            """Fire once on lift. Set confirm to a short message to require explicit approval."""
+            label = str(label)
+            token = str(key) if key is not None else label + "/" + icon
+            name = "button/" + token
+            if confirm is not None:
+                self._state("button", token, None, None, None)
+                if not isinstance(confirm, str) or not confirm.strip():
+                    raise ValueError("Pass a non-empty confirmation message")
+            clicked = self._control(rect).button(label, icon, "primary" if primary else style,
+                                                  enabled, name)
+            if confirm is None:
+                return clicked
+            popup = self._editor
+            if popup is not None and popup.name == name:
+                if not enabled or popup.title != label or popup.message != confirm:
+                    self._editor = None
+                elif popup.choice is True:
+                    self._editor = None
+                    return True
+            elif clicked:
+                self._editor = _TouchPopup(name, self._page, label, message=confirm,
+                                           danger=style == "danger")
+            return False
+
+        def section(self, title="", detail="", *, rect=None):
+            """Small heading with optional trailing text. No arguments draws a divider."""
+            self._control(rect).section(str(title), str(detail))
+
+        def badge(self, label, tone="accent", *, icon="", rect=None):
+            self._control(rect).badge(str(label), tone, icon)
+
+        def metric(self, label, value, unit="", *, icon="", tone="accent", rect=None):
+            """Draw a card with a large value and a smaller unit."""
+            self._control(rect).metric(str(label), str(value), str(unit), icon, tone)
+            return value
+
+        def gauge(self, label, value, max=100, *, min=0, unit="", tone="accent", rect=None):
+            """Draw a radial gauge. Its arc saturates but the readout keeps the input value."""
+            if not all(map(_math.isfinite, (min, max, value))) or min >= max:
+                raise ValueError("Expected finite gauge values with min < max")
+            self._control(rect).gauge(str(label), f"{value:g}{unit}", (value-min)/(max-min), tone)
+            return value
+
+        def chart(self, label, values, *, min=None, max=None, unit="", tone="accent", bars=False,
+                  history=48, key=None, rect=None):
+            """Append a scalar to a rolling chart, or draw a sequence directly. Return its last value."""
+            if type(history) is not int or not 2 <= history <= 192:
+                raise ValueError("history must be in 2..192")
+            if isinstance(values, (float, int)):
+                if not _math.isfinite(values):
+                    raise ValueError("Expected finite chart values")
+                name, _ = self._state("chart", label, key, None, None)
+                code = self._page, name
+                data = self._series.get(code)
+                if data is None or data.maxlen != history:
+                    if data is None and len(self._series) >= 8:
+                        del self._series[next(iter(self._series))]
+                    data = self._series[code] = _deque(data or (), maxlen=history)
+                data.append(float(values))
+                points = list(data)
+            else:
+                if isinstance(values, (str, bytes)):
+                    raise TypeError("Pass a number or a numeric sequence")
+                points = list(values[-history:]) if isinstance(values, (tuple, list)) else list(
+                    _deque(values, maxlen=history))
+            lo = (_builtins.min(points) if points else 0) if min is None else min
+            hi = (_builtins.max(points) if points else 1) if max is None else max
+            if lo >= hi:
+                if min is None:
+                    lo = hi - 1
+                if max is None:
+                    hi = lo + (2 if min is None else 1)
+            last = points[-1] if points else None
+            label_value = "" if last is None else f"{last:g}{unit}"
+            self._control(rect).chart(str(label), label_value, points, lo, hi, tone, bars)
+            return last
+
+        def item(self, label, detail="", *, icon="", tone="accent", enabled=True, key=None, rect=None):
+            """A tappable settings row with a right arrow."""
+            name, _ = self._state("item", label, key, None, None)
+            return self._control(rect).item(str(label), str(detail), icon, tone, enabled, name)
+
+        def tile(self, label, detail="", *, icon="", tone="accent", selected=False, enabled=True,
+                 key=None, rect=None):
+            """A large tappable shortcut, optionally highlighted by the caller."""
+            name, _ = self._state("tile", label, key, None, None)
+            return self._control(rect).tile(str(label), str(detail), icon, tone, selected, enabled, name)
+
+        def stepper(self, label, value=None, min=0, max=100, step=1, *, unit="", default=None,
+                    on_change=None, key=None, rect=None):
+            """Tap minus/plus once or hold to repeat. Integral bounds and step return an int."""
+            name, before = self._state("stepper", label, key, value, min if default is None else default)
+            if (not all(map(_math.isfinite, (min, max, step, before))) or not min <= before <= max
+                    or step <= 0 or step < 1e-9):
+                raise ValueError("Expected min <= value <= max and step >= 1e-9")
+            direction = self._control(rect).stepper(str(label), f"{before:g}{unit}",
+                                                    before > min, before < max, name)
+            after = before
+            if direction:
+                after = _builtins.min(max, _builtins.max(min, round(before + direction * step, 9)))
+            if all(type(n) is int for n in (min, max, step, before)):
+                after = int(after)
+            return self._commit(name, before, after, on_change)
+
+        def color(self, colors=("#5be7c4", "#65b7ff", "#bc9aff", "#ff8792", "#ffc45b", "#89d889"),
+                  value=None, *, default=None, on_change=None, key="palette", rect=None):
+            """Tap a swatch. Accept #RRGGBB, 0xRRGGBB or RGB triplets and return an RGB triplet."""
+            shades = tuple(_gui_rgb(c) for c in _islice(colors, 13))
+            if not 1 <= len(shades) <= 12 or len(set(shades)) != len(shades):
+                raise ValueError("Expected 1..12 different palette colors")
+            name, before = self._state("color", "", key, value, shades[0] if default is None else default)
+            rgb = _gui_rgb(before)
+            if rgb not in shades:
+                raise ValueError("Selected color is not in the palette")
+            index = self._control(rect).swatches(shades, shades.index(rgb), name)
+            def triplet(x):
+                return x >> 16, x >> 8 & 255, x & 255
+            return self._commit(name, triplet(rgb), triplet(shades[index]), on_change)
+
+        def nav(self, items, value=None, *, icons=(), default=0, on_change=None, key="nav"):
+            """Put this first. Return a zero-based index, keeping the bar fixed at the bottom."""
+            names = _gui_choices(items, 2, 6)
+            name, before = self._state("nav", "", key, value, default)
+            if icons:
+                icons = _gui_choices(icons, len(names), len(names))
+            after = self._control().nav(names, icons, before, name)
+            return self._commit(name, before, after, on_change)
+
+        def joystick(self, *, deadzone=.08, on_change=None, key="pad", rect=None):
+            """Return (x,y) inside the unit disk, positive up/right, zero on release or cancellation."""
+            name, before = self._state("joystick", "", key, None, (0., 0.))
+            after = self._control(rect).joystick(deadzone, name)
+            return self._commit(name, before, after, on_change)
+
+        def select(self, label, items, value=None, *, default=None, on_change=None, key=None, rect=None):
+            """Tap to open a scrollable list. Return the selected text."""
+            options = _gui_choices(items, 1, 256)
+            if len(set(options)) != len(options):
+                raise ValueError("Use distinct choices")
+            name, before = self._state("select", label, key, value, options[0] if default is None else default)
+            before = str(before)
+            if before not in options:
+                raise ValueError("Selected value is not an option")
+            popup, after = self._editor, before
+            if popup is not None and popup.name == name:
+                if popup.options != options or popup.title != str(label) or options[popup.current] != before:
+                    self._editor = None
+                elif popup.choice is not None:
+                    after = options[popup.choice]
+                    self._editor = None
+            if self._control(rect).field(str(label), after, name):
+                self._editor = _TouchPopup(name, self._page, str(label), options, options.index(after))
+            return self._commit(name, before, after, on_change)
+
+        def _field(self, name, label, value, display, limit, on_change, rect, low=None,
+                   high=None, decimals=None):
+            page = self._page
+            active = self._editor
+            if active is not None and active.name == name:
+                active.limit = limit
+                active.low, active.high, active.decimals = low, high, decimals
+                if active.done:
+                    new = active.result()
+                    self._editor = None
+                    if new is not None:
+                        value = self._commit(name, value, new, on_change)
+                        display = str(value) if decimals is None else f"{value:.{decimals}f}"
+            if self._control(rect).field(str(label), display, name):
+                active = self._editor = _TouchEditor(name, display)
+                active.page = page
+                active.limit = limit
+                active.low, active.high, active.decimals = low, high, decimals
+            if active is not None and active.name == name:
+                hint = str(label)
+                if decimals is not None and (low is not None or high is not None):
+                    hint += "  " + ("" if low is None else str(low)) + " ~ " + (
+                        "" if high is None else str(high))
+                active.hint = hint
+            return self._commit(name, value, value, None)
+
+        def input(self, label, value=None, *, default="", max_length=32,
+                  on_change=None, key=None, rect=None):
+            """Edit short names with a touch keyboard. OK commits, X discards."""
+            name, value = self._state("input", label, key, value, default)
+            if not isinstance(max_length, int) or not 1 <= max_length <= 128:
+                raise ValueError("max_length must be in 1..128")
+            if not isinstance(value, str) or len(value) > max_length or "\0" in value:
+                raise ValueError("Expected text within max_length")
+            return self._field(name, label, value, value, max_length, on_change, rect)
+
+        def number(self, label, value=None, min=None, max=None, *, default=None, decimals=0,
+                   on_change=None, key=None, rect=None):
+            """Open a numeric keypad. Invalid values cannot be confirmed."""
+            if not isinstance(decimals, int) or not 0 <= decimals <= 6:
+                raise ValueError("decimals must be in 0..6")
+            if (min is not None and not _math.isfinite(min) or
+                    max is not None and not _math.isfinite(max) or
+                    min is not None and max is not None and max < min):
+                raise ValueError("Expected finite bounds with min <= max")
+            if default is None:
+                default = min if min is not None and min > 0 else max if max is not None and max < 0 else 0
+            name, value = self._state("number", label, key, value, default)
+            if not _math.isfinite(value) or abs(value) >= 1e12:
+                raise ValueError("Expected a finite value with fewer than 13 integer digits")
+            value = round(float(value), decimals) if decimals else int(round(value))
+            if min is not None and value < min or max is not None and value > max:
+                raise ValueError("Number is outside the allowed range")
+            text = f"{value:.{decimals}f}"
+            return self._field(name, label, value, text, 20, on_change, rect, min, max, decimals)
+
+        def switch(self, label, value=None, *, default=False, on_change=None, key=None, rect=None):
+            """The whole row toggles. Omit value to remember the state across frames."""
+            name, value = self._state("switch", label, key, value, default)
+            new = self._control(rect).toggle(str(label), bool(value), name)
+            return self._commit(name, bool(value), new, on_change)
+
+        def slider(self, label, value=None, min=0, max=100, step=1, *,
+                   default=None, on_change=None, key=None, rect=None):
+            """Slide horizontally or tap the track. Integral bounds/step give an int."""
+            name, value = self._state("slider", label, key, value, min if default is None else default)
+            new = self._control(rect).slider(str(label), value, min, max, step, name)
+            if isinstance(step, int) and isinstance(min, int) and isinstance(max, int):
+                new = round(new)
+            elif isinstance(value, float) and _math.isclose(new, value, rel_tol=1e-7):
+                new = value
+            return self._commit(name, value, new, on_change)
+
+        def checkbox(self, label, value=None, *, default=False, on_change=None, key=None, rect=None):
+            """Tap anywhere on the row to check or uncheck it."""
+            name, old = self._state("checkbox", label, key, value, default)
+            new = self._control(rect).checkbox(str(label), bool(old), name)
+            return self._commit(name, bool(old), new, on_change)
+
+        def collapse(self, label, value=None, *, default=False, on_change=None, key=None, rect=None):
+            """Use 'if ui.collapse("Advanced"):' to show nested controls when expanded."""
+            name, old = self._state("collapse", label, key, value, default)
+            new = self._control(rect).collapse(str(label), bool(old), name)
+            return self._commit(name, bool(old), new, on_change)
+
+        def radio(self, items, value=None, *, default=0, on_change=None, key=None, rect=None):
+            """Return the checked index of a vertical group of 1..16 options."""
+            items = _gui_choices(items, 1, 16)
+            name, old = self._state("radio", items, key, value, default)
+            new = self._control(rect).radio(items, old, name)
+            return self._commit(name, old, new, on_change)
+
+        def wheel(self, items, value=None, *, default=0, on_change=None, key=None, rect=None):
+            """Scroll one column vertically or tap a neighbor. Return its zero-based index."""
+            items = _gui_choices(items, 1, 256)
+            name, old = self._state("wheel", items, key, value, default)
+            new = self._control(rect).wheel(items, old, name)
+            return self._commit(name, old, new, on_change)
+
+        def dpad(self, *, on_change=None, key="pad", rect=None):
+            """Four directions, positive right/up. The center, lift and cancellation return (0,0)."""
+            name, old = self._state("dpad", "", key, None, (0, 0))
+            new = self._control(rect).dpad(name)
+            return self._commit(name, old, new, on_change)
+
+        def text(self, text, *, max_lines=8, align="left", muted=False, rect=None):
+            """Wrap UTF-8 text at the available width. Use label() for a single short line."""
+            self._control(rect).text(str(text), max_lines, align, muted)
+
+        def log(self, lines, *, rows=4, offset=0, rect=None):
+            """Show a bounded tail of an indexable log without copying or retaining its history."""
+            if (type(rows) is not int or not 1 <= rows <= 32 or type(offset) is not int or offset < 0):
+                raise ValueError("Expected 1..32 rows and a nonnegative offset")
+            if isinstance(lines, (str, bytes, dict)) or not hasattr(lines, "__getitem__"):
+                raise TypeError("Use an indexable sequence of log lines")
+            stop = max(0, len(lines) - offset)
+            tail = [str(lines[i])[:1024] for i in range(max(0, stop - rows), stop)]
+            self._control(rect).log(tail, rows)
+
+        def spinner(self, label="", *, tone="accent", rect=None):
+            """Nonblocking activity indicator, updated from the frame loop at 12 steps/s."""
+            self._control(rect).spinner(str(label), int(time.monotonic() * 12) % 12, tone)
+
+        def histogram(self, source, *, label="亮度", bins=32, stride=1, channel="luma",
+                      roi=None, tone="accent", rect=None):
+            """Plot and return histogram counts for luma, r, g or b. Sample every stride pixels in x/y."""
+            if roi is None:
+                roi = (0, 0, 0, 0)
+            elif not isinstance(roi, (tuple, list)) or len(roi) != 4 or roi[2] <= 0 or roi[3] <= 0:
+                raise ValueError("Expected a nonempty (x,y,w,h) region")
+            return self._control(rect).histogram(source, str(label), bins, stride, channel, roi, tone)
+
+        def gallery(self, images, *, columns=3, height=0, fit="cover", key="gallery", on_select=None):
+            """Show an indexable collection of ImageBuffers and return the tapped index or None."""
+            if isinstance(images, (str, bytes, dict)) or not hasattr(images, "__getitem__"):
+                raise TypeError("Use an indexable sequence of thumbnails")
+            name, _ = self._state("gallery", "", key, None, None)
+            p = self._control()
+            self._fetching = True
+            try:
+                index = p.gallery(images, len(images), columns, height, fit, name)
+            finally:
+                self._fetching = False
+            if index >= 0:
+                if on_select is not None:
+                    on_select(index)
+                return index
+
+        def file_picker(self, label="选择文件", directory=".", *, suffixes=(), on_select=None,
+                        key=None, rect=None):
+            """Scan one directory on tap only. Return a selected path once, never open or overwrite it."""
+            name, _ = self._state("file", label, key, None, None)
+            root = os.fspath(directory)
+            if not isinstance(root, str) or not root or "\0" in root:
+                raise ValueError("Expected a directory name")
+            if isinstance(suffixes, str):
+                suffixes = (suffixes,)
+            filters = tuple(_islice(suffixes, 17))
+            if len(filters) > 16 or any(not isinstance(f, str) or not f for f in filters):
+                raise ValueError("Pass at most 16 nonempty filename suffixes")
+            if filters:
+                filters = tuple(f.lower() for f in filters)
+            result = None
+            popup = self._editor
+            if popup is not None and popup.name == name:
+                if popup.source != (root, filters, str(label)):
+                    self._editor = None
+                elif popup.choice is not None:
+                    result = os.path.join(root, popup.options[popup.choice])
+                    self._editor = None
+            if self._control(rect).item(str(label), "", "gallery", "accent", True, name):
+                options = []
+                title = str(label)
+                try:
+                    with os.scandir(root) as entries:
+                        for i, entry in enumerate(entries):
+                            if i >= 4096:
+                                title += " · 部分文件"
+                                break
+                            if (entry.name.startswith(".") or
+                                    (filters and not entry.name.lower().endswith(filters)) or
+                                    not entry.is_file(follow_symlinks=False)):
+                                continue
+                            # Filesystem surrogate escapes cannot be drawn as UTF-8 labels.
+                            if any(0xd800 <= ord(c) <= 0xdfff for c in entry.name):
+                                continue
+                            if len(options) >= 256:
+                                title += " · 前 256 项"
+                                break
+                            options.append(entry.name)
+                except OSError:
+                    self.toast("无法读取目录")
+                else:
+                    if options:
+                        options.sort(key=str.casefold)
+                        self._editor = _TouchPopup(name, self._page, title, tuple(options))
+                        self._editor.source = root, filters, str(label)
+                    else:
+                        self.toast("没有匹配的文件")
+            if result is not None:
+                if on_select is not None:
+                    on_select(result)
+                return result
+
+        def range_slider(self, label, min=0, max=100, *, step=1, value=None, default=None,
+                         on_change=None, key=None, rect=None):
+            """Drag either end of an interval. Return (lower, upper), always in order."""
+            name, pair = self._state("range", label, key, value,
+                                     (min, max) if default is None else default)
+            if not isinstance(pair, (tuple, list)) or len(pair) != 2:
+                raise ValueError("Expected two endpoints")
+            a, b = pair
+            if any(type(n) is int and abs(n) > 2**53 for n in (min, max, step, a, b)):
+                raise ValueError("Integer range endpoints and step must fit exactly in a double")
+            if not (min <= a <= b <= max and min < max and step > 0):
+                raise ValueError("Expected min <= lower <= upper <= max and step > 0")
+            x, y = self._control(rect).range_slider(str(label), a, b, min, max, step, name)
+            if all(type(n) is int for n in (min, max, step, a, b)):
+                new = (round(x), round(y))
+            else:
+                # Preserve untouched endpoints and non-grid bounds exactly.
+                def clean(old, raw):
+                    if raw == old or raw == min or raw == max or step < 1e-9:
+                        return raw
+                    rounded = round(raw, 9)
+                    return rounded if abs(raw-rounded) < step*1e-6 else raw
+                new = (clean(a, x), clean(b, y))
+            return self._commit(name, (a, b), new, on_change)
+
+        def point(self, *, rect=None, key="point", on_select=None):
+            """Return canvas (x, y) once on a tap, otherwise None. rect restricts the hit area."""
+            name, _ = self._state("point", "", key, None, None)
+            x, y = self._control(rect).point(name)
+            if x >= 0:
+                if on_select is not None:
+                    on_select((x, y))
+                return x, y
+
+        def roi(self, *, rect=None, min_size=4, key="roi", on_select=None):
+            """Drag in any direction. Return canvas (x,y,w,h) on lift, including both endpoints."""
+            name, _ = self._state("roi", "", key, None, None)
+            result = self._control(rect).roi(min_size, name)
+            if result[2]:
+                region = tuple(result)
+                if on_select is not None:
+                    on_select(region)
+                return region
+
+        def image(self, source, *, fit="contain", select=None, min_size=4, key=None,
+                  on_select=None, rect=None):
+            """Draw a packed ImageBuffer. Optional point or roi selection uses source pixels."""
+            if select not in (None, "point", "roi"):
+                raise ValueError("select must be 'point', 'roi' or None")
+            if on_select is not None and select is None:
+                raise ValueError("Provide select when using on_select")
+            name = ""
+            if select is not None:
+                name, _ = self._state("image/" + select, "", key, None, None)
+            area = self._control(rect).image(source, fit, select or "", min_size, name)
+            if area[2]:
+                result = tuple(area[:2]) if select == "point" else tuple(area)
+                if on_select is not None:
+                    on_select(result)
+                return result
+
+        def list(self, items, *, icon="", height=0, key="list", on_select=None):
+            """Draw only the visible rows of an indexable sequence. Return tapped index or None."""
+            if isinstance(items, (str, bytes, dict)) or not hasattr(items, "__getitem__"):
+                raise TypeError("Use an indexable sequence of labels or (label, detail, icon) rows")
+            name, _ = self._state("list", "", key, None, None)
+            p = self._control()
+            self._fetching = True
+            try:
+                index = p.list(items, len(items), icon, height, name)
+            finally:
+                self._fetching = False
+            if index >= 0:
+                if on_select is not None:
+                    on_select(index)
+                return index
+
+        def tabs(self, items, value=None, *, default=0, on_change=None, key=None, rect=None):
+            """Return a zero-based selected index."""
+            if isinstance(items, str):
+                raise TypeError("Pass a list of tab names")
+            items = tuple(map(str, items))
+            name, value = self._state("tabs", items, key, value, default)
+            new = self._control(rect).tabs(items, value, name)
+            return self._commit(name, value, new, on_change)
+
+        def progress(self, current, max=100, *, rect=None):
+            if not _math.isfinite(max) or max <= 0:
+                raise ValueError("max must be positive and finite")
+            self._control(rect).progress(current / max)
+            return current
+
+        def toast(self, text, duration=1.2):
+            """Show a temporary message on top of this page. Does not block touch input."""
+            self._toast_message = str(text)
+            self._toast_until = time.monotonic() + duration
+
+
+class Display:
+    """Preview over the active VigIDE session. Existing transports remain available.
+
+    The USB launcher supplies VGP_FD. Otherwise this uses DisplayUDP with its
+    usual SSH discovery. With latest=True, USB queues at most one waiting image.
+    Do not modify a queued DMA image until flush(), or request copy=True.
+    """
+
+    def __init__(self, jpeg_quality=75, *, latest=False, copy=False, mpp_channel=-1):
+        if "DisplayUSB" in globals() and DisplayUSB.available():
+            self._output = DisplayUSB(jpeg_quality, mpp_channel)
+            self.backend = "usb"
+        else:
+            self._output = DisplayUDP(jpeg_quality=jpeg_quality, mpp_channel=mpp_channel)
+            self.backend = "udp"
+        self._queue = self.backend == "usb" and bool(latest)
+        self._copy = bool(copy)
+
+    def display(self, image):
+        if self._queue:
+            return self._output.submit(image, copy=self._copy)
+        return self._output.display(image)
+
+    def flush(self, timeout_ms=2000):
+        return self._output.flush(timeout_ms) if self._queue else True
+
+    def is_initialized(self):
+        return self._output.is_initialized()
+
+    def release(self):
+        self._output.release()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.release()
+
+
 _NativeDisplaySPI = globals().get("DisplaySPI")
 _NativeMppRecorder = globals().get("MppRecorder")
 _SHORT_GPIO_PIN_PATTERN = re.compile(r"^(?:GPIO)?(?P<bank>\d+)_?(?P<group>[A-Da-d])(?P<index>[0-7])(?:_d)?$")

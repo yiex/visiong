@@ -27,7 +27,7 @@ def require_snippets(block: str, function_name: str, snippets) -> None:
 def main() -> int:
     text = LOWLEVEL_CPP.read_text(encoding="utf-8")
 
-    if "bool build_strided_input_copy_plan(" not in text:
+    if "TensorRows build_strided_input_copy_plan(" not in text:
         print(f"missing build_strided_input_copy_plan helper in {LOWLEVEL_CPP}", file=sys.stderr)
         return 1
 
@@ -40,7 +40,7 @@ def main() -> int:
         set_input_from_float_block = extract_block(
             text,
             "void LowLevelNPU::set_input_from_float(",
-            "SourceDmaContext prepare_source_dma(",
+            "void LowLevelNPU::set_input_image(",
         )
     except ValueError as exc:
         print(f"{LOWLEVEL_CPP}: {exc}", file=sys.stderr)
@@ -52,8 +52,8 @@ def main() -> int:
             "set_input_buffer",
             [
                 "build_strided_input_copy_plan(",
-                "std::vector<uint8_t> packed(",
-                "copy_data_with_stride(mem->virt_addr,",
+                "if (bytes > plan.packed)",
+                "plan.write(mem->virt_addr, bytes, zero_pad",
             ],
         )
         require_snippets(
@@ -61,8 +61,8 @@ def main() -> int:
             "set_input_from_float",
             [
                 "build_strided_input_copy_plan(",
-                "packed.assign(packed_bytes, 0);",
-                "copy_data_with_stride(mem->virt_addr,",
+                "if (count > plan.packed / elem_size)",
+                "plan.write(mem->virt_addr, count * elem_size, zero_pad",
             ],
         )
     except ValueError as exc:

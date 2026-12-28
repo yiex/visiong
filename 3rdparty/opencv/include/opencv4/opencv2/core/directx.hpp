@@ -1,3 +1,4 @@
+// VisionG maintains the documentation in this copy of the OpenCV header.
 /*M///////////////////////////////////////////////////////////////////////////////////////
 //
 //  IMPORTANT: READ BEFORE DOWNLOADING, COPYING, INSTALLING OR USING.
@@ -77,7 +78,6 @@ using namespace cv::ocl;
 //
 //! @{
 
-// TODO static functions in the Context class
 //! @brief Creates OpenCL context from D3D11 device
 //
 //! @param pD3D11Device - pointer to D3D11 device

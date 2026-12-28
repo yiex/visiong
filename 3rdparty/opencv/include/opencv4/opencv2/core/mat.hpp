@@ -1,3 +1,4 @@
+// VisionG maintains the documentation in this copy of the OpenCV header.
 /*M///////////////////////////////////////////////////////////////////////////////////////
 //
 //  IMPORTANT: READ BEFORE DOWNLOADING, COPYING, INSTALLING OR USING.
@@ -609,7 +610,7 @@ struct CV_EXPORTS MatSize
     Size operator()() const;
     const int& operator[](int i) const;
     int& operator[](int i);
-    operator const int*() const CV_NOEXCEPT;  // TODO OpenCV 4.0: drop this
+    operator const int*() const CV_NOEXCEPT;
     bool operator == (const MatSize& sz) const CV_NOEXCEPT;
     bool operator != (const MatSize& sz) const CV_NOEXCEPT;
 
@@ -2455,7 +2456,6 @@ typedef Mat_<Vec2d> Mat2d;
 typedef Mat_<Vec3d> Mat3d;
 typedef Mat_<Vec4d> Mat4d;
 
-/** @todo document */
 class CV_EXPORTS UMat
 {
 public:

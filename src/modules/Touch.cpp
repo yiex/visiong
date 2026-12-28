@@ -23,13 +23,10 @@
 
 namespace {
 
-constexpr uint8_t kFt6336uChipIdRegister = 0xA8;
+constexpr uint8_t kFt6336uVendorRegister = 0xA8;
 constexpr uint8_t kFt6336uTouchCountRegister = 0x02;
-constexpr uint8_t kFt6336uPoint1Register = 0x03;
-constexpr uint8_t kFt6336uPoint2Register = 0x09;
-constexpr uint8_t kFt6336uExpectedChipId = 0x11;
+constexpr uint8_t kFt6336uVendorId = 0x11;
 
-constexpr uint16_t kGt911CommandRegister = 0x8040;
 constexpr uint16_t kGt911ConfigVersion = 0x8047;
 constexpr uint16_t kGt911StatusRegister = 0x814E;
 constexpr uint16_t kGt911Point1Register = 0x814F;
@@ -37,7 +34,7 @@ constexpr uint8_t kGt911MaxTouchPoints = 5;
 constexpr uint8_t kGt911PointSize = 8;
 constexpr uint8_t kGt911DefaultAddress = 0x5D;
 constexpr int kFakeTouchDefaultPort = 8765;
-constexpr int kFakeTouchDefaultHoldMs = 250;
+constexpr int kFakeTouchDefaultHoldMs = 0;
 constexpr int kFakeTouchDefaultStaleMs = 2000;
 
 bool read_registers_8bit(int fd, uint8_t reg_start, uint8_t* buffer, int len) {
@@ -83,28 +80,20 @@ TouchPoint apply_rotation(int raw_x,
                           int original_width,
                           int original_height,
                           int rotation_degrees) {
-    TouchPoint point{raw_x, raw_y};
-    int target_width = original_height;
-    int target_height = original_width;
-
-    if (rotation_degrees == 270) {
-        point.x = (original_height - 1) - raw_y;
-        point.y = raw_x;
-    } else if (rotation_degrees == 90) {
-        point.x = raw_y;
-        point.y = (original_width - 1) - raw_x;
-    } else if (rotation_degrees == 180) {
-        point.x = (original_width - 1) - raw_x;
-        point.y = (original_height - 1) - raw_y;
-        target_width = original_width;
-        target_height = original_height;
+    const int x = std::clamp(raw_x, 0, original_width - 1);
+    const int y = std::clamp(raw_y, 0, original_height - 1);
+    switch (rotation_degrees) {
+        case 90:  return {y, original_width - 1 - x};
+        case 180: return {original_width - 1 - x, original_height - 1 - y};
+        case 270: return {original_height - 1 - y, x};
+        default:  return {x, y};
     }
+}
 
-    if (rotation_degrees != 0) {
-        point.x = std::max(0, std::min(point.x, target_width - 1));
-        point.y = std::max(0, std::min(point.y, target_height - 1));
-    }
-    return point;
+void validate_geometry(int w, int h, int rotation) {
+    if (w <= 0 || h <= 0 || w > 32767 || h > 32767 ||
+        (rotation != 0 && rotation != 90 && rotation != 180 && rotation != 270))
+        throw std::invalid_argument("[Touch] Expected positive geometry and 0/90/180/270 degrees.");
 }
 
 std::string trim_copy(const std::string& value) {
@@ -275,6 +264,7 @@ bool parse_fake_touch_packet(const char* data, ssize_t len, FakeTouchEvent& even
 }  // namespace
 
 struct FT6336U_Touch::Impl {
+    bool cancelled = false;
     std::string i2c_bus_path;
     uint8_t device_address = 0;
     int i2c_fd = -1;
@@ -284,6 +274,7 @@ struct FT6336U_Touch::Impl {
 };
 
 struct GT911_Touch::Impl {
+    bool cancelled = false;
     std::string i2c_bus_path;
     uint8_t device_address = kGt911DefaultAddress;
     int i2c_fd = -1;
@@ -293,9 +284,12 @@ struct GT911_Touch::Impl {
     int max_x = 480;
     int max_y = 320;
     bool swap_xy = false;
+    std::vector<TouchPoint> last;
+    std::chrono::steady_clock::time_point last_ready{};
 };
 
 struct FakeTouch::Impl {
+    bool cancelled = false;
     using Clock = std::chrono::steady_clock;
 
     int socket_fd = -1;
@@ -358,7 +352,9 @@ struct FakeTouch::Impl {
 
     void apply_event(const FakeTouchEvent& event) {
         const auto now = Clock::now();
-        if (!geometry_configured && event.width > 0 && event.height > 0) {
+        cancelled = event.action == FakeTouchAction::Cancel;
+        if (!geometry_configured && event.width > 0 && event.height > 0 &&
+            event.width <= 32767 && event.height <= 32767) {
             original_width = event.width;
             original_height = event.height;
         }
@@ -378,6 +374,11 @@ struct FakeTouch::Impl {
 
         pressed = true;
         if (event.action == FakeTouchAction::Up) {
+            if (hold_ms <= 0) {
+                pressed = false;
+                release_pending = false;
+                return;
+            }
             release_pending = true;
             release_at = now + std::chrono::milliseconds(std::max(1, hold_ms));
         } else {
@@ -412,8 +413,18 @@ struct FakeTouch::Impl {
             return;
         }
 
-        const FakeTouchEvent event = pending_events.front();
-        pending_events.pop_front();
+        FakeTouchEvent event = pending_events.front();
+        // A fast swipe can consist of DOWN and UP only. Deliver a final
+        // position before lifting so a swipe cannot turn into a button tap.
+        if (event.action == FakeTouchAction::Up && pressed && !release_pending && hold_ms <= 0 &&
+            (point.x != std::clamp(event.x,0,original_width-1) ||
+             point.y != std::clamp(event.y,0,original_height-1))) {
+            event.action = FakeTouchAction::Move;
+        } else {
+            pending_events.pop_front();
+        }
+        if (!pressed && event.action != FakeTouchAction::Down && event.action != FakeTouchAction::Cancel)
+            return; // Ignore a late MOVE/UP after a cancel or lost DOWN.
         apply_event(event);
     }
 
@@ -433,6 +444,7 @@ struct FakeTouch::Impl {
 
         if (pressed && !release_pending && stale_ms > 0 &&
             now - last_event_at > std::chrono::milliseconds(stale_ms)) {
+            cancelled = true;
             pressed = false;
         }
     }
@@ -512,6 +524,7 @@ FakeTouch::~FakeTouch() {
 void FakeTouch::configure_geometry(int original_width,
                                    int original_height,
                                    int rotation_degrees) {
+    validate_geometry(original_width, original_height, rotation_degrees);
     m_impl->original_width = std::max(1, original_width);
     m_impl->original_height = std::max(1, original_height);
     m_impl->rotation_degrees = rotation_degrees;
@@ -519,6 +532,9 @@ void FakeTouch::configure_geometry(int original_width,
 }
 
 void FakeTouch::release() {
+    m_impl->cancelled = true;
+    m_impl->pressed = m_impl->has_point = m_impl->release_pending = false;
+    m_impl->pending_events.clear();
     m_impl->close_socket();
 }
 
@@ -558,14 +574,14 @@ FT6336U_Touch::FT6336U_Touch(const std::string& i2c_bus_path, uint8_t device_add
                                  std::to_string(m_impl->device_address));
     }
 
-    uint8_t chip_id = 0;
-    if (!read_registers_8bit(m_impl->i2c_fd, kFt6336uChipIdRegister, &chip_id, 1)) {
+    uint8_t vendor_id = 0;
+    if (!read_registers_8bit(m_impl->i2c_fd, kFt6336uVendorRegister, &vendor_id, 1)) {
         release();
-        throw std::runtime_error("[Touch] Failed to read FT6336U chip ID.");
+        throw std::runtime_error("[Touch] Failed to read FT6336U vendor ID.");
     }
-    if (chip_id != kFt6336uExpectedChipId) {
+    if (vendor_id != kFt6336uVendorId) {
         release();
-        throw std::runtime_error("[Touch] Unexpected FT6336U chip ID: " + std::to_string(chip_id));
+        throw std::runtime_error("[Touch] Unexpected FT6336U vendor ID: " + std::to_string(vendor_id));
     }
 
     std::cout << "[Touch] FT6336U initialized on " << m_impl->i2c_bus_path << " (0x" << std::hex
@@ -579,12 +595,14 @@ FT6336U_Touch::~FT6336U_Touch() {
 void FT6336U_Touch::configure_geometry(int original_width,
                                        int original_height,
                                        int rotation_degrees) {
+    validate_geometry(original_width, original_height, rotation_degrees);
     m_impl->original_width = original_width;
     m_impl->original_height = original_height;
     m_impl->rotation_degrees = rotation_degrees;
 }
 
 void FT6336U_Touch::release() {
+    m_impl->cancelled = true;
     if (m_impl->i2c_fd >= 0) {
         close(m_impl->i2c_fd);
         m_impl->i2c_fd = -1;
@@ -592,47 +610,33 @@ void FT6336U_Touch::release() {
 }
 
 bool FT6336U_Touch::is_pressed() {
-    uint8_t touch_count = 0;
-    if (!read_registers_8bit(m_impl->i2c_fd, kFt6336uTouchCountRegister, &touch_count, 1)) {
-        return false;
-    }
-    return (touch_count & 0x0F) > 0;
+    return !get_touch_points().empty();
 }
 
 std::vector<TouchPoint> FT6336U_Touch::get_touch_points() {
+    // Latch count and both point records together. A lift can otherwise
+    // occur between the count read and the individual coordinate reads.
+    uint8_t report[1 + 2 * 6]{};
+    m_impl->cancelled = !read_registers_8bit(m_impl->i2c_fd, kFt6336uTouchCountRegister,
+                                            report, sizeof(report));
+    const int count = report[0] & 0x0f;
+    if (count > 2) m_impl->cancelled = true;
+    if (m_impl->cancelled || !count) return {};
+
     std::vector<TouchPoint> points;
-    if (m_impl->i2c_fd < 0) {
-        return points;
-    }
-
-    uint8_t status = 0;
-    if (!read_registers_8bit(m_impl->i2c_fd, kFt6336uTouchCountRegister, &status, 1)) {
-        return points;
-    }
-
-    const uint8_t touch_count = status & 0x0F;
-    if (touch_count == 0 || touch_count > 2) {
-        return points;
-    }
-
-    std::vector<uint8_t> p1(6);
-    if (read_registers_8bit(m_impl->i2c_fd, kFt6336uPoint1Register, p1.data(), static_cast<int>(p1.size()))) {
-        const int raw_x = ((p1[0] & 0x0F) << 8) | p1[1];
-        const int raw_y = ((p1[2] & 0x0F) << 8) | p1[3];
-        points.push_back(apply_rotation(raw_x, raw_y, m_impl->original_width, m_impl->original_height,
+    points.reserve(count);
+    for (int i = 0; i < count; ++i) {
+        const uint8_t* p = report + 1 + i * 6;
+        const int event = p[0] >> 6;
+        if (event == 1) continue; // UP
+        if (event == 3) {
+            m_impl->cancelled = true;
+            return {};
+        }
+        points.push_back(apply_rotation(((p[0] & 15) << 8) | p[1], ((p[2] & 15) << 8) | p[3],
+                                        m_impl->original_width, m_impl->original_height,
                                         m_impl->rotation_degrees));
     }
-
-    if (touch_count > 1) {
-        std::vector<uint8_t> p2(6);
-        if (read_registers_8bit(m_impl->i2c_fd, kFt6336uPoint2Register, p2.data(), static_cast<int>(p2.size()))) {
-            const int raw_x = ((p2[0] & 0x0F) << 8) | p2[1];
-            const int raw_y = ((p2[2] & 0x0F) << 8) | p2[3];
-            points.push_back(apply_rotation(raw_x, raw_y, m_impl->original_width, m_impl->original_height,
-                                            m_impl->rotation_degrees));
-        }
-    }
-
     return points;
 }
 
@@ -647,7 +651,7 @@ GT911_Touch::GT911_Touch(const std::string& i2c_bus_path,
     m_impl->max_x = max_x > 0 ? max_x : 480;
     m_impl->max_y = max_y > 0 ? max_y : 320;
     m_impl->swap_xy = swap_xy;
-    configure_geometry(480, 320, 0);
+    configure_geometry(m_impl->max_x, m_impl->max_y, 0);
 
     m_impl->i2c_fd = open(m_impl->i2c_bus_path.c_str(), O_RDWR);
     if (m_impl->i2c_fd < 0) {
@@ -664,11 +668,11 @@ GT911_Touch::GT911_Touch(const std::string& i2c_bus_path,
     uint8_t config_version = 0;
     if (!read_registers_16bit(m_impl->i2c_fd, kGt911ConfigVersion, &config_version, 1)) {
         release();
-        throw std::runtime_error("[Touch] GT911 not responding at address 0x" +
-                                 std::to_string(m_impl->device_address) + " on " + m_impl->i2c_bus_path);
+        std::ostringstream message;
+        message << "[Touch] GT911 not responding at address 0x" << std::hex
+                << int(m_impl->device_address) << " on " << m_impl->i2c_bus_path;
+        throw std::runtime_error(message.str());
     }
-
-    write_register_16bit(m_impl->i2c_fd, kGt911CommandRegister, 0x00);
 
     std::cout << "[Touch] GT911 initialized on " << m_impl->i2c_bus_path << " (0x" << std::hex
               << static_cast<int>(m_impl->device_address) << std::dec << ", config v"
@@ -683,12 +687,14 @@ GT911_Touch::~GT911_Touch() {
 void GT911_Touch::configure_geometry(int original_width,
                                      int original_height,
                                      int rotation_degrees) {
+    validate_geometry(original_width, original_height, rotation_degrees);
     m_impl->original_width = original_width;
     m_impl->original_height = original_height;
     m_impl->rotation_degrees = rotation_degrees;
 }
 
 void GT911_Touch::release() {
+    m_impl->cancelled = true;
     if (m_impl->i2c_fd >= 0) {
         close(m_impl->i2c_fd);
         m_impl->i2c_fd = -1;
@@ -696,45 +702,43 @@ void GT911_Touch::release() {
 }
 
 bool GT911_Touch::is_pressed() {
-    uint8_t status = 0;
-    if (!read_registers_16bit(m_impl->i2c_fd, kGt911StatusRegister, &status, 1)) {
-        return false;
-    }
-    if (status & 0x80) {
-        return false;
-    }
-    return (status & 0x0F) > 0;
+    return !get_touch_points().empty();
 }
 
 std::vector<TouchPoint> GT911_Touch::get_touch_points() {
-    std::vector<TouchPoint> points;
-    if (m_impl->i2c_fd < 0) {
-        return points;
-    }
-
+    using Clock = std::chrono::steady_clock;
+    const auto now = Clock::now();
+    auto cancel = [&]() -> std::vector<TouchPoint> {
+        m_impl->last.clear();
+        m_impl->cancelled = true;
+        return {};
+    };
     uint8_t status = 0;
-    if (!read_registers_16bit(m_impl->i2c_fd, kGt911StatusRegister, &status, 1)) {
-        return points;
+    if (!read_registers_16bit(m_impl->i2c_fd, kGt911StatusRegister, &status, 1))
+        return cancel();
+
+    // Bit 7 means a fresh report. Polling faster than the sensor must not
+    // synthesize a release between reports. Bound retention on a stalled bus.
+    if (!(status & 0x80)) {
+        if (!m_impl->last.empty() && now - m_impl->last_ready > std::chrono::milliseconds(160))
+            return cancel();
+        return m_impl->last;
     }
-    if (status & 0x80) {
-        return points;
-    }
-
-    const uint8_t touch_count = std::min<uint8_t>(status & 0x0F, kGt911MaxTouchPoints);
-    if (touch_count == 0) {
-        return points;
-    }
-
-    for (uint8_t i = 0; i < touch_count; ++i) {
-        const uint16_t point_reg = static_cast<uint16_t>(kGt911Point1Register + i * kGt911PointSize);
-        uint8_t buf[kGt911PointSize] = {};
-        if (!read_registers_16bit(m_impl->i2c_fd, point_reg, buf, sizeof(buf))) {
-            continue;
-        }
-
-        const uint16_t raw_x = static_cast<uint16_t>(buf[1]) | (static_cast<uint16_t>(buf[2]) << 8);
-        const uint16_t raw_y = static_cast<uint16_t>(buf[3]) | (static_cast<uint16_t>(buf[4]) << 8);
-
+    const int count = status & 15;
+    uint8_t data[kGt911MaxTouchPoints * kGt911PointSize]{};
+    const bool valid = count <= kGt911MaxTouchPoints && (!count ||
+        read_registers_16bit(m_impl->i2c_fd, kGt911Point1Register, data, count * kGt911PointSize));
+    // A zero-contact report also needs acknowledgement.
+    if (!write_register_16bit(m_impl->i2c_fd, kGt911StatusRegister, 0) || !valid)
+        return cancel();
+    m_impl->cancelled = false;
+    m_impl->last_ready = now;
+    auto& points = m_impl->last;
+    points.clear();
+    for (int i = 0; i < count; ++i) {
+        const uint8_t* buf = data + i * kGt911PointSize;
+        const int raw_x = buf[1] | (buf[2] << 8);
+        const int raw_y = buf[3] | (buf[4] << 8);
         int display_x = 0;
         int display_y = 0;
         if (m_impl->swap_xy) {
@@ -753,7 +757,12 @@ std::vector<TouchPoint> GT911_Touch::get_touch_points() {
                                         m_impl->rotation_degrees));
     }
 
-    write_register_16bit(m_impl->i2c_fd, kGt911StatusRegister, 0x00);
-
     return points;
+}
+
+bool TouchDevice::sample_cancelled() const {
+    if (auto* p = dynamic_cast<const GT911_Touch*>(this)) return p->m_impl->cancelled;
+    if (auto* p = dynamic_cast<const FT6336U_Touch*>(this)) return p->m_impl->cancelled;
+    if (auto* p = dynamic_cast<const FakeTouch*>(this)) return p->m_impl->cancelled;
+    return false;
 }

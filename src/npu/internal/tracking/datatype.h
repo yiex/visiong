@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <cstdlib>
+#include <stdexcept>
 
 enum tensor_layout_e {
     NN_TENSORT_LAYOUT_UNKNOWN = 0,
@@ -54,8 +55,7 @@ static size_t nn_tensor_type_to_size(tensor_datatype_e type)
     case NN_TENSOR_FLOAT16:
         return sizeof(uint16_t);
     default:
-        NN_LOG_ERROR("unsupported tensor type");
-        std::exit(-1);
+        throw std::invalid_argument("NanoTrack: unsupported tensor type");
     }
 }
 
@@ -63,8 +63,7 @@ static size_t nn_tensor_type_to_size(tensor_datatype_e type)
 {
     if (attr.n_dims != 4)
     {
-        NN_LOG_ERROR("unsupported input dims");
-        std::exit(-1);
+        throw std::invalid_argument("NanoTrack: unsupported input dims");
     }
     data.attr.n_dims = attr.n_dims;
     data.attr.index = 0;
@@ -89,8 +88,7 @@ static size_t nn_tensor_type_to_size(tensor_datatype_e type)
     }
     else
     {
-        NN_LOG_ERROR("unsupported input layout");
-        std::exit(-1);
+        throw std::invalid_argument("NanoTrack: unsupported input layout");
     }
     data.attr.n_elems = data.attr.dims[0] * data.attr.dims[1] * data.attr.dims[2] * data.attr.dims[3];
     const uint32_t compact_size = data.attr.n_elems * nn_tensor_type_to_size(data.attr.type);
@@ -101,8 +99,7 @@ static size_t nn_tensor_type_to_size(tensor_datatype_e type)
 {
     if (attr.n_dims != 4)
     {
-        NN_LOG_ERROR("unsupported input dims");
-        std::exit(-1);
+        throw std::invalid_argument("NanoTrack: unsupported input dims");
     }
     data.attr.n_dims = attr.n_dims;
     data.attr.index = 0;
@@ -126,8 +123,7 @@ static size_t nn_tensor_type_to_size(tensor_datatype_e type)
     }
     else
     {
-        NN_LOG_ERROR("unsupported input layout");
-        std::exit(-1);
+        throw std::invalid_argument("NanoTrack: unsupported input layout");
     }
     data.attr.n_elems = data.attr.dims[0] * data.attr.dims[1] * data.attr.dims[2] * data.attr.dims[3];
     data.attr.size = data.attr.n_elems * sizeof(float);
@@ -137,8 +133,7 @@ static size_t nn_tensor_type_to_size(tensor_datatype_e type)
 {
     if (attr.n_dims != 4)
     {
-        NN_LOG_ERROR("unsupported input dims");
-        std::exit(-1);
+        throw std::invalid_argument("NanoTrack: unsupported input dims");
     }
     data.attr.n_dims = attr.n_dims;
     data.attr.index = attr.index;

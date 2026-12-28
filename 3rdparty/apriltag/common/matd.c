@@ -540,10 +540,8 @@ matd_t *matd_inverse(const matd_t *x)
 
 
 
-// TODO Optimization: Some operations we could perform in-place,
-// saving some memory allocation work. E.g., ADD, SUBTRACT. Just need
-// to make sure that we don't do an in-place modification on a matrix
-// that was an input argument!
+// In-place operations on intermediate results can reduce allocations.
+// Input matrices must not be modified.
 
 // handle right-associative operators, greedily consuming them. These
 // include transpose and inverse. This is called by the main recursion
@@ -1116,7 +1114,6 @@ static matd_svd_t matd_svd_tall(matd_t *A, int flags)
             for (int i = 0; i < vlen; i++)
                 v[i] /= mag;
 
-            // TODO: optimize these multiplications
             // matd_t *Q = matd_identity(A->ncols);
             //  for (int i = 0; i < vlen; i++)
             //    for (int j = 0; j < vlen; j++)

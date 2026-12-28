@@ -10,6 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 EXPECTED = "LGPL-3.0-or-later"
 # Adapted files keep upstream licenses; see licenses/SOURCES.md. / 适配文件保留上游许可，来源见对应文档。
 UPSTREAM_LICENSES = {
+    "src/core/internal/vg_clock_uapi.h": "GPL-2.0 WITH Linux-syscall-note",
     "src/npu/yolo26.cpp": "Apache-2.0",
     "src/npu/internal/yolo26_decode.h": "Apache-2.0",
     "scripts/convert_yolo26.py": "Apache-2.0",
@@ -20,6 +21,7 @@ DIRECTORIES = [
     ROOT / "src",
     ROOT / "include",
     ROOT / "scripts",
+    ROOT / "examples",
     ROOT / "docs",
     ROOT / "cmake",
     ROOT / ".github/workflows",

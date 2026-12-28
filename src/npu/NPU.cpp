@@ -5,6 +5,12 @@
 #include "visiong/core/BufferStateMachine.h"
 #include "visiong/core/RgaHelper.h"
 #include "core/internal/rga_utils.h"
+#include "core/internal/rga_source.h"
+#include "core/internal/pixel_layout.h"
+#include "internal/letterbox.h"
+#include "internal/yolo11_split.h"
+#include "internal/rknn_model_utils.h"
+#include <chrono>
 #include "im2d.h"
 #include "internal/models/yolov5.h"
 #include "internal/models/yolo11.h"
@@ -30,48 +36,6 @@
 #endif
 
 namespace {
-
-struct SourceDmaContext {
-    std::unique_ptr<RgaDmaBuffer> uploaded_dma;
-    std::unique_ptr<RgaDmaBuffer> wrapped_dma;
-    const RgaDmaBuffer* current = nullptr;
-};
-
-void upload_image_to_dma(const ImageBuffer& image, RgaDmaBuffer& dma) {
-    const int bpp = get_bpp_for_format(image.format);
-    copy_data_with_stride(
-        dma.get_vir_addr(),
-        dma.get_wstride() * bpp / 8,
-        image.get_data(),
-        image.w_stride * bpp / 8,
-        image.height,
-        image.width * bpp / 8);
-    visiong::bufstate::mark_cpu_write(dma);
-}
-
-SourceDmaContext prepare_source_dma(const ImageBuffer& image) {
-    SourceDmaContext ctx;
-    if (image.is_zero_copy() && image.get_dma_fd() >= 0) {
-        // Non-owning DMA wrapper over existing ImageBuffer storage. / 对现有 ImageBuffer 存储的非拥有型 DMA 封装。
-        ctx.wrapped_dma = std::make_unique<RgaDmaBuffer>(
-            image.get_dma_fd(),
-            const_cast<void*>(image.get_data()),
-            image.get_size(),
-            image.width,
-            image.height,
-            static_cast<int>(image.format),
-            image.w_stride,
-            image.h_stride);
-        ctx.current = ctx.wrapped_dma.get();
-        return ctx;
-    }
-
-    ctx.uploaded_dma =
-        std::make_unique<RgaDmaBuffer>(image.width, image.height, static_cast<int>(image.format));
-    upload_image_to_dma(image, *ctx.uploaded_dma);
-    ctx.current = ctx.uploaded_dma.get();
-    return ctx;
-}
 
 bool ensure_dma_cache(std::unique_ptr<RgaDmaBuffer>* cache, int width, int height, int format) {
     if (cache == nullptr) {
@@ -491,7 +455,7 @@ void pack_rgb_to_mlsd_rgba_input(const ImageBuffer& rgb_img, rknn_app_context_t*
 
 bool rga_resize_convert_to_dma(const ImageBuffer& src_image, RgaDmaBuffer& dst_dma) {
     try {
-        SourceDmaContext src_dma_ctx = prepare_source_dma(src_image);
+        const visiong::RgaSource src_dma_ctx(src_image);
         if (src_dma_ctx.current == nullptr) {
             return false;
         }
@@ -501,7 +465,8 @@ bool rga_resize_convert_to_dma(const ImageBuffer& src_image, RgaDmaBuffer& dst_d
                                                 visiong::bufstate::AccessIntent::Overwrite);
         const im_rect src_rect = {0, 0, src_dma_ctx.current->get_width(), src_dma_ctx.current->get_height()};
         const im_rect dst_rect = {0, 0, dst_dma.get_width(), dst_dma.get_height()};
-        if (improcess(src_dma_ctx.current->get_buffer(), dst_dma.get_buffer(), {}, src_rect, dst_rect, {}, IM_SYNC) !=
+        const auto target = rga_rgb_target(dst_dma.get_buffer(), src_image.full_range_yuv());
+        if (improcess(src_dma_ctx.current->get_buffer(), target, {}, src_rect, dst_rect, {}, IM_SYNC) !=
             IM_STATUS_SUCCESS) {
             return false;
         }
@@ -577,6 +542,90 @@ bool try_prepare_mlsd_input_fast(const ImageBuffer& img_buf,
 }
 }  // namespace
 
+// The tensor belongs to RKNN. Release its RGA import before destroying the
+// runtime. The mutex in NPU serializes this state, preparation and inference.
+struct NPUPreprocessState {
+    std::unique_ptr<visiong::npu::split11::Decoder> split;
+    std::unique_ptr<object_detect_result_list> legacy;
+    std::unique_ptr<RgaDmaBuffer> tensor;
+    std::shared_ptr<RgaDmaBuffer> upload;
+    NPUPreprocessInfo info;
+    bool valid = false;
+
+    void bind(const rknn_app_context_t& app, PIXEL_FORMAT_E format) {
+        if (tensor && tensor->get_mpi_format() == static_cast<int>(format)) return;
+        valid = false;
+        tensor.reset();
+        const auto* mem = app.input_mems[0];
+        if (!mem || !app.input_attrs || mem->fd < 0 || app.model_channel != 3 ||
+            app.input_attrs[0].type != RKNN_TENSOR_UINT8 || app.input_attrs[0].fmt != RKNN_TENSOR_NHWC)
+            throw std::invalid_argument("Detection requires a three-channel NHWC uint8 DMA input");
+        const auto [ws, hs] = resolve_npu_input_strides(app, app.model_width, app.model_height);
+        const visiong::PixelLayout layout(app.model_width, app.model_height, 24, ws, hs, mem->size);
+        tensor = std::make_unique<RgaDmaBuffer>(mem->fd, mem->virt_addr, mem->size,
+                                                app.model_width, app.model_height, format, ws, hs);
+    }
+
+    void prepare(const ImageBuffer& image, const im_rect& roi, const visiong::Letterbox& box,
+                 PIXEL_FORMAT_E format, uint32_t padding, std::unique_ptr<RgaDmaBuffer>& scratch) {
+        using namespace visiong::bufstate;
+        const visiong::RgaSource source(image, &upload);
+        const auto& src = *source.current;
+        const auto in = src.get_buffer();
+        const auto out = tensor->get_buffer();
+        const bool full = box.covers(out.width, out.height);
+        const bool fill = !full && (!valid || info.destination != box.rect());
+        // Never reuse padding after a failed preparation or changed tensor.
+        valid = false;
+        info = {};
+        const im_rect dst_rect = {box.x, box.y, box.w, box.h};
+        const bool yuv = image.format == RK_FMT_YUV420SP || image.format == RK_FMT_YUV420SP_VU;
+        const bool odd = ((roi.x | roi.y | roi.width | roi.height) & 1) != 0;
+        prepare_device_read(src, BufferOwner::RGA);
+        prepare_device_write(*tensor, BufferOwner::RGA,
+                             full || fill ? AccessIntent::Overwrite : AccessIntent::ReadModifyWrite);
+        if (fill) {
+            const im_rect area = {0, 0, out.width, out.height};
+            const uint32_t rgb = 0xff000000u | (padding * 0x010101u);
+            if (imfill(out, area, rgb) != IM_STATUS_SUCCESS)
+                throw std::runtime_error("RGA tensor padding failed");
+        }
+
+        // An odd NV12/NV21 ROI cuts through a 2x2 chroma sample. Convert in
+        // full-frame coordinates first, then crop RGB without rounding the ROI.
+        bool converted = yuv && odd;
+        const auto rgb_dst = rga_rgb_target(out, image.full_range_yuv());
+        if (!converted && improcess(in, rgb_dst, {}, roi, dst_rect, {}, IM_SYNC) != IM_STATUS_SUCCESS) {
+            if (!yuv) throw std::runtime_error("RGA tensor crop/resize failed");
+            converted = true;
+        }
+        if (converted) {
+            ensure_dma_cache(&scratch, image.width, image.height, format);
+            prepare_device_write(*scratch, BufferOwner::RGA, AccessIntent::Overwrite);
+            const auto rgb = scratch->get_buffer();
+            if (imcvtcolor(in, rgb, in.format, rgb.format,
+                           image.full_range_yuv() ? IM_YUV_TO_RGB_BT601_FULL : IM_COLOR_SPACE_DEFAULT) != IM_STATUS_SUCCESS)
+                throw std::runtime_error("RGA YUV to RGB conversion failed");
+            mark_device_write(*scratch, BufferOwner::RGA);
+            prepare_device_read(*scratch, BufferOwner::RGA);
+            if (improcess(rgb, out, {}, roi, dst_rect, {}, IM_SYNC) != IM_STATUS_SUCCESS)
+                throw std::runtime_error("RGA tensor RGB crop/resize failed");
+        } else {
+            scratch.reset();
+        }
+        mark_device_write(*tensor, BufferOwner::RGA);
+        prepare_device_read(*tensor, BufferOwner::NPU);
+        info = {{roi.x, roi.y, roi.width, roi.height}, box.rect(), box.scale,
+                1 + int(fill) + int(converted), source.uploaded, fill, converted};
+        valid = true;
+    }
+};
+
+NPUPreprocessInfo NPU::preprocess_info() const {
+    std::lock_guard<std::mutex> lock(m_runtime_mutex);
+    return m_preprocess ? m_preprocess->info : NPUPreprocessInfo{};
+}
+
 NPU::NPU(ModelType model_type, const std::string& model_path, const std::string& label_path, float box_thresh, float nms_thresh)
     : m_app_ctx(std::make_unique<rknn_app_context_t>()),
       m_model_type(model_type),
@@ -600,7 +649,20 @@ NPU::~NPU() {
 int NPU::initialize_runtime(bool print_log) {
     const int init_ret = init_model_dispatch(m_model_type, m_model_path, m_app_ctx.get());
     int ret = init_ret;
-    if (ret == 0) {
+    const unsigned outputs = m_app_ctx->io_num.n_output;
+    const bool pose = m_model_type == ModelType::YOLO11_POSE;
+    const bool seg = m_model_type == ModelType::YOLO11_SEG;
+    if (ret == 0 && (pose || seg) && outputs >= 9) {
+        try {
+            m_preprocess = std::make_unique<NPUPreprocessState>();
+            m_preprocess->split = std::make_unique<visiong::npu::split11::Decoder>(
+                *m_app_ctx, pose, m_label_path, m_box_thresh, m_nms_thresh);
+        } catch (...) {
+            m_preprocess.reset();
+            release_model_dispatch(m_model_type, m_app_ctx.get());
+            throw;
+        }
+    } else if (ret == 0) {
         ret = init_postprocess_dispatch(m_model_type, m_label_path, m_box_thresh, m_nms_thresh, m_app_ctx.get(),
                                         &m_yolov5_post_ctx, &m_yolo11_post_ctx, &m_yolo11_seg_post_ctx,
                                         &m_yolo11_pose_post_ctx, &m_yolo26_post_ctx);
@@ -625,6 +687,8 @@ int NPU::initialize_runtime(bool print_log) {
 }
 
 void NPU::release_runtime() {
+    m_preprocess.reset();
+    m_cached_infer_cvt_dma.reset();
     if (!m_initialized) {
         deinit_postprocess_dispatch(m_model_type, m_yolov5_post_ctx, m_yolo11_post_ctx, m_yolo11_seg_post_ctx,
                                 m_yolo11_pose_post_ctx, m_yolo26_post_ctx);
@@ -655,141 +719,69 @@ bool NPU::try_recover_runtime(const char* reason) {
     return true;
 }
 
-std::vector<Detection> NPU::inference(const ImageBuffer& img_buf, const std::tuple<int, int, int, int>& roi, const std::string& model_format_str) {
+std::vector<Detection> NPU::inference(const ImageBuffer& image,
+                                      const std::tuple<int, int, int, int>& roi,
+                                      const std::string& format) {
+    return inference_impl(image, roi, format, nullptr);
+}
+
+std::vector<Detection> NPU::inference_impl(const ImageBuffer& img_buf,
+                                           const std::tuple<int, int, int, int>& roi,
+                                           const std::string& model_format_str,
+                                           ImageBuffer* release_after_prepare) {
     std::lock_guard<std::mutex> lock(m_runtime_mutex);
     if (!m_initialized || !img_buf.is_valid()) throw std::runtime_error("NPU invalid state or input.");
 
     // 1) Validate input format and infer model input format. / 1）校验输入格式，并推断模型输入格式。
+    using Clock = std::chrono::steady_clock;
+    const auto start = Clock::now();
     PIXEL_FORMAT_E target_format = parse_model_input_format(model_format_str);
     
     if (visiong::is_gray8_format(img_buf.format)) {
         throw std::invalid_argument("NPU does not support Grayscale input directly. Please provide color image or convert first.");
     }
 
-    // 2) Prepare source DMA (zero-copy when possible). / 2）准备源 DMA（尽可能走零拷贝）。
-    SourceDmaContext src_dma_ctx = prepare_source_dma(img_buf);
-    const RgaDmaBuffer* current_dma_buf = src_dma_ctx.current;
-
-    int current_width = img_buf.width;
-    int current_height = img_buf.height;
-
-    // 3) ROI handling. Crop via reusable DMA cache when ROI is provided. / 3）处理 ROI。若提供 ROI，则通过可复用 DMA 缓存完成裁切。
-    int roi_x = 0;
-    int roi_y = 0;
-    int roi_w = 0;
-    int roi_h = 0;
-    const bool has_roi = normalize_roi(roi, img_buf.width, img_buf.height, roi_x, roi_y, roi_w, roi_h);
-    bool roi_applied = false;
-
-    if (has_roi && ensure_dma_cache(&m_cached_infer_roi_dma, roi_w, roi_h, static_cast<int>(img_buf.format))) {
-        const im_rect crop_rect = {roi_x, roi_y, roi_w, roi_h};
-        visiong::bufstate::prepare_device_read(*current_dma_buf, visiong::bufstate::BufferOwner::RGA);
-        visiong::bufstate::prepare_device_write(*m_cached_infer_roi_dma,
-                                                visiong::bufstate::BufferOwner::RGA,
-                                                visiong::bufstate::AccessIntent::Overwrite);
-        if (imcrop(current_dma_buf->get_buffer(), m_cached_infer_roi_dma->get_buffer(), crop_rect) == IM_STATUS_SUCCESS) {
-            visiong::bufstate::mark_device_write(*m_cached_infer_roi_dma, visiong::bufstate::BufferOwner::RGA);
-            current_dma_buf = m_cached_infer_roi_dma.get();
-            current_width = roi_w;
-            current_height = roi_h;
-            roi_applied = true;
-        }
+    int roi_x, roi_y, roi_w, roi_h;
+    if (!normalize_roi(roi, img_buf.width, img_buf.height, roi_x, roi_y, roi_w, roi_h)) {
+        roi_w = img_buf.width;
+        roi_h = img_buf.height;
     }
-    const int roi_offset_x = roi_applied ? roi_x : 0;
-    const int roi_offset_y = roi_applied ? roi_y : 0;
+    const int roi_offset_x = roi_x;
+    const int roi_offset_y = roi_y;
+    const auto box = visiong::fit_rgb_tensor(roi_w, roi_h, m_app_ctx->model_width, m_app_ctx->model_height);
+    const float scale = box.scale;
+    const int pad_x = box.x;
+    const int pad_y = box.y;
+    if (!m_preprocess) m_preprocess = std::make_unique<NPUPreprocessState>();
+    m_preprocess->bind(*m_app_ctx, target_format);
+    m_preprocess->prepare(img_buf, {roi_x, roi_y, roi_w, roi_h}, box, target_format,
+                          (m_model_type == ModelType::YOLO26 || m_preprocess->split) ? 114 : 128, m_cached_infer_cvt_dma);
 
-    // 4) Compute letterbox parameters. / 4）计算 letterbox 参数。
-    const int model_w = m_app_ctx->model_width;
-    const int model_h = m_app_ctx->model_height;
-    float scale = std::min((float)model_w / current_width, (float)model_h / current_height);
-    int scaled_w = static_cast<int>(current_width * scale) & ~1;
-    int scaled_h = static_cast<int>(current_height * scale) & ~1;
-    int pad_x = (model_w - scaled_w) / 2 & ~1;
-    int pad_y = (model_h - scaled_h) / 2 & ~1;
+    const int max_x = img_buf.width - 1;
+    const int max_y = img_buf.height - 1;
+    // Synchronous RGA has finished. An asynchronous detector no longer needs
+    // to keep a camera slot leased during the much longer RKNN computation.
+    if (release_after_prepare) *release_after_prepare = ImageBuffer{};
 
-    // 5) Write letterbox output directly into NPU input memory. / 5）将 letterbox 输出直接写入 NPU 输入内存。
-    // Pull required strides from model input attrs.
-    const auto [npu_w_stride, npu_h_stride] = resolve_npu_input_strides(*m_app_ctx, model_w, model_h);
-
-    // Construct a non-owning wrapper over NPU input memory. / 在 NPU 输入内存之上构造一个非拥有型包装。
-    // Pass NPU strides explicitly so RGA writes into the correct layout.
-    RgaDmaBuffer npu_input_wrapper(
-        m_app_ctx->input_mems[0]->fd, 
-        m_app_ctx->input_mems[0]->virt_addr, 
-        m_app_ctx->input_mems[0]->size,
-        model_w, model_h, 
-        static_cast<int>(target_format),
-        npu_w_stride, npu_h_stride 
-    );
-
-    // 5b) Tightened RGA path: try direct YUV->RGB/BGR + resize + letterbox. / 5b）收紧后的 RGA 路径：尝试直接做 YUV->RGB/BGR + resize + letterbox。
-    const bool src_is_yuv = (current_dma_buf->get_mpi_format() == static_cast<int>(RK_FMT_YUV420SP) ||
-                             current_dma_buf->get_mpi_format() == static_cast<int>(RK_FMT_YUV420SP_VU));
-    const bool model_expects_rgb_bgr = (target_format == RK_FMT_RGB888 || target_format == RK_FMT_BGR888);
-    const bool src_uploaded_from_cpu = (src_dma_ctx.uploaded_dma != nullptr);
-
-    const int padding = m_model_type == ModelType::YOLO26 ? 114 : 128;
-    bool letterbox_done = false;
-
-    if (src_is_yuv && model_expects_rgb_bgr && m_cached_direct_yuv_to_rgb_letterbox != 0) {
-        try {
-            rga_letterbox_op(*current_dma_buf,
-                             npu_input_wrapper,
-                             std::make_tuple(padding, padding, padding),
-                             src_uploaded_from_cpu,
-                             false);
-            letterbox_done = true;
-            m_cached_direct_yuv_to_rgb_letterbox = 1;
-        } catch (const std::exception&) {
-            if (m_cached_direct_yuv_to_rgb_letterbox < 0) {
-                VISIONG_LOG_WARN("NPU",
-                                 "Direct YUV->RGB/BGR letterbox unsupported, fallback to imcvtcolor+letterbox.");
-            }
-            m_cached_direct_yuv_to_rgb_letterbox = 0;
+    // Run inference. / 6）执行推理。
+    const auto prepared = Clock::now();
+    auto& timing = m_preprocess->info;
+    using Milliseconds = std::chrono::duration<float, std::milli>;
+    timing.prepare_ms = Milliseconds(prepared-start).count();
+    if (m_preprocess->split) {
+        if (visiong::npu::rknn::run_and_sync_outputs(m_app_ctx.get(), "YOLO11") != 0) {
+            if (try_recover_runtime("YOLO11 split inference failed")) return {};
+            throw std::runtime_error("YOLO11 split inference failed");
         }
+        const auto ready = Clock::now();
+        auto results = m_preprocess->split->decode(box, roi_x, roi_y, roi_w, roi_h);
+        timing.native_split = true;
+        timing.run_ms = Milliseconds(ready-prepared).count();
+        timing.decode_ms = Milliseconds(Clock::now()-ready).count();
+        return results;
     }
-
-    if (!letterbox_done) {
-        const bool need_cvtcolor = src_is_yuv && model_expects_rgb_bgr;
-        const RgaDmaBuffer* letterbox_src = current_dma_buf;
-        bool letterbox_src_cpu_dirty = src_uploaded_from_cpu;
-
-        if (need_cvtcolor) {
-            if (!ensure_dma_cache(&m_cached_infer_cvt_dma,
-                                  current_width,
-                                  current_height,
-                                  static_cast<int>(target_format))) {
-                throw std::runtime_error("NPU failed to allocate conversion DMA cache.");
-            }
-            const int src_rga_fmt = convert_mpi_to_rga_format(current_dma_buf->get_mpi_format());
-            const int dst_rga_fmt = convert_mpi_to_rga_format(static_cast<int>(target_format));
-            visiong::bufstate::prepare_device_read(*current_dma_buf, visiong::bufstate::BufferOwner::RGA);
-            visiong::bufstate::prepare_device_write(*m_cached_infer_cvt_dma,
-                                                    visiong::bufstate::BufferOwner::RGA,
-                                                    visiong::bufstate::AccessIntent::Overwrite);
-            if (imcvtcolor(current_dma_buf->get_buffer(),
-                           m_cached_infer_cvt_dma->get_buffer(),
-                           src_rga_fmt,
-                           dst_rga_fmt) != IM_STATUS_SUCCESS) {
-                throw std::runtime_error("NPU RGA imcvtcolor (YUV->RGB) failed.");
-            }
-            visiong::bufstate::mark_device_write(*m_cached_infer_cvt_dma, visiong::bufstate::BufferOwner::RGA);
-            letterbox_src = m_cached_infer_cvt_dma.get();
-            letterbox_src_cpu_dirty = false;
-        }
-
-        rga_letterbox_op(*letterbox_src,
-                         npu_input_wrapper,
-                         std::make_tuple(padding, padding, padding),
-                         letterbox_src_cpu_dirty,
-                         false);
-    }
-
-    // Hand input ownership back to NPU after RGA writes. / 在 RGA 写入完成后，把输入所有权交还给 NPU。
-    visiong::bufstate::prepare_device_read(npu_input_wrapper, visiong::bufstate::BufferOwner::NPU);
-    
-    // 6) Run inference. / 6）执行推理。
-    object_detect_result_list od_results;
+    if (!m_preprocess->legacy) m_preprocess->legacy = std::make_unique<object_detect_result_list>();
+    auto& od_results = *m_preprocess->legacy;
     memset(&od_results, 0, sizeof(od_results));
 
     try {
@@ -805,13 +797,13 @@ std::vector<Detection> NPU::inference(const ImageBuffer& img_buf, const std::tup
         throw;
     }
 
-    // 7) Pack model outputs into API-level detection objects. / 7）把模型输出封装成 API 层检测对象。
+    // Pack model outputs into API-level detection objects. / 7）把模型输出封装成 API 层检测对象。
+    const auto dispatched = Clock::now();
+    timing.run_ms = Milliseconds(dispatched-prepared).count();
     std::vector<Detection> detections;
     detections.reserve(od_results.count);
     const bool has_native_xyxy = (m_model_type == ModelType::YOLO26 || m_model_type == ModelType::YOLO11 || m_model_type == ModelType::YOLO11_SEG);
     const bool has_pose_keypoints = (m_model_type == ModelType::YOLO11_POSE);
-    const int max_x = std::max(0, static_cast<int>(img_buf.width) - 1);
-    const int max_y = std::max(0, static_cast<int>(img_buf.height) - 1);
     const float inv_scale = (scale > 1e-6f) ? (1.0f / scale) : 1.0f;
 
     for (int i = 0; i < od_results.count; ++i) {
@@ -879,9 +871,10 @@ std::vector<Detection> NPU::inference(const ImageBuffer& img_buf, const std::tup
                 }
             }
 
-            detections.push_back(d);
+            detections.push_back(std::move(d));
         }
     }
+    timing.decode_ms = Milliseconds(Clock::now()-dispatched).count();
     return detections;
 }
 
@@ -946,8 +939,8 @@ std::vector<float> NPU::get_face_feature(const ImageBuffer& face_image) {
     const int model_h = m_app_ctx->model_height;
 
     // 1) Prepare source DMA (zero-copy when possible). / 1) 准备 源 DMA (零拷贝 当 possible).
-    SourceDmaContext src_dma_ctx = prepare_source_dma(face_image);
-    const RgaDmaBuffer* current_dma_buf = src_dma_ctx.current;
+    const visiong::RgaSource src_dma_ctx(face_image);
+    const RgaDmaBuffer* current_dma_buf = src_dma_ctx.current.get();
 
     // Fetch NPU input stride. / 获取 NPU 输入 stride。
     const auto [npu_w_stride, npu_h_stride] = resolve_npu_input_strides(*m_app_ctx, model_w, model_h);
@@ -966,8 +959,8 @@ std::vector<float> NPU::get_face_feature(const ImageBuffer& face_image) {
     rga_letterbox_op(*current_dma_buf,
                      npu_input_wrapper,
                      {128, 128, 128},
-                     src_dma_ctx.uploaded_dma != nullptr,
-                     false);
+                     src_dma_ctx.uploaded,
+                     false, face_image.full_range_yuv());
     visiong::bufstate::prepare_device_read(npu_input_wrapper, visiong::bufstate::BufferOwner::NPU);
 
     // 4) Run inference. / 4）执行推理。

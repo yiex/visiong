@@ -10,14 +10,13 @@ This repository uses `.github/workflows/release.yml` to verify builds against st
 
 ## Workflow steps
 
-1. Checkout VisionG source.
-1. Checkout VisionG source.
+1. Check out the requested revision of VisionG.
 2. Fetch Luckfox SDK, RKNN Toolkit2, and librga.
 3. Run `scripts/stage_release_deps.sh` to stage dependencies into `_stage/`.
 4. Build with `./build.sh --deps-root _stage --no-package`, plus optional `VISIONG_ENABLE_IVE/NPU/GUI` toggles from workflow inputs.
-5. Create `visiong_cpp.zip` and `visiong_python.zip` with `scripts/create_release_archives.sh`.
-6. Write release notes from the current build outputs.
-7. Upload/publish the two binary packages.
+5. Build the `visiong_hw.ko` kernel module and strip debug information.
+6. Create and validate `visiong_cpp.zip` and `visiong_python.zip`.
+7. Upload both packages as workflow artifacts. Tagged builds also publish the release notes and packages.
 
 ## Expected staged layout
 
@@ -40,7 +39,7 @@ _stage/
 
 - Tag push to `v*.*.*`: build, audit, upload artifacts, and publish/update the GitHub release for that tag.
 - Manual `workflow_dispatch` without `release_tag`: build and upload artifacts only.
-- Manual `workflow_dispatch` with `release_tag`: build the currently selected ref, refresh release notes, and update the GitHub release assets/body for that tag.
+- Manual `workflow_dispatch` with `release_tag`: check out the specified tag, refresh release notes, and update the GitHub release assets/body for that tag.
 - Both workflows also accept `visiong_enable_ive`, `visiong_enable_npu`, and `visiong_enable_gui` so forks can trim components directly from the dispatch form.
 
 ## Variables

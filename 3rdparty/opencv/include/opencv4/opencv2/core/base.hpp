@@ -1,3 +1,4 @@
+// VisionG maintains the documentation in this copy of the OpenCV header.
 /*M///////////////////////////////////////////////////////////////////////////////////////
 //
 //  IMPORTANT: READ BEFORE DOWNLOADING, COPYING, INSTALLING OR USING.
@@ -426,7 +427,7 @@ It does not throw exception, but terminates the application.
 #endif // CV_STATIC_ANALYSIS
 
 //! @cond IGNORED
-#if !defined(__OPENCV_BUILD)  // TODO: backward compatibility only
+#if !defined(__OPENCV_BUILD)  // Backward compatibility.
 #ifndef CV_ErrorNoReturn
 #define CV_ErrorNoReturn CV_Error
 #endif

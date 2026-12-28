@@ -8,6 +8,8 @@ from pathlib import PurePosixPath
 import sys
 import zipfile
 
+from source_inputs import SOURCE_INPUTS
+
 ROOT_PREFIX = "visiong"
 ALLOWED_TOP_LEVEL = {
     ".github",
@@ -22,6 +24,8 @@ ALLOWED_TOP_LEVEL = {
     "build.sh",
     "cmake",
     "docs",
+    "drivers",
+    "examples",
     "include",
     "licenses",
     "release",
@@ -58,14 +62,19 @@ REQUIRED_FILES = {
     ".github/workflows/binary-artifact.yml",
     "scripts/create_source_release.sh",
     "src/core/Camera.cpp",
-}
+    "src/core/internal/vg_clock_uapi.h",
+    "scripts/source_inputs.py",
+    "3rdparty/quirc/lib/quirc.c",
+    "3rdparty/quirc/lib/quirc.h",
+    "docs/MEDIA_INPUT.md",
+    "docs/CHANGES_1_3_1.md",
+} | SOURCE_INPUTS
 FORBIDDEN_PREFIXES = {
     ".git",
     "_deps",
     "_stage",
     "build",
     "dist",
-    "examples",
     "lib",
     "opencv",
     "tests",
@@ -77,9 +86,14 @@ FORBIDDEN_PREFIXES = {
     "3rdparty/rknpu2",
     "3rdparty/rockchip_samples",
     "3rdparty/target_python",
+    "3rdparty/opencv",
 }
 FORBIDDEN_SUFFIXES = (
     ".a",
+    ".ko",
+    ".rknn",
+    ".onnx",
+    ".pyc",
     ".log",
     ".o",
     ".so",
@@ -113,9 +127,13 @@ def main() -> int:
                 continue
 
             rel_text = rel_path.as_posix()
+            if rel_text in files:
+                problems.append(f"duplicate source entry: {rel_text}")
             files.add(rel_text)
 
             top_level = rel_path.parts[0]
+            if top_level in {"examples", "drivers"} and rel_text not in SOURCE_INPUTS:
+                problems.append(f"unlisted SDK source input: {rel_text}")
             if top_level not in ALLOWED_TOP_LEVEL:
                 problems.append(f"unexpected top-level entry in source archive: {rel_text}")
 

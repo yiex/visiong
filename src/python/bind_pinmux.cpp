@@ -1159,14 +1159,14 @@ void bind_pinmux(py::module_& m) {
         .def_readonly("overlay_name", &vp::NpuClockApplyResult::overlay_name)
         .def_readonly("message", &vp::NpuClockApplyResult::message);
 
-    py::class_<vp::NpuClock>(m, "NpuClock", "RV1106 NPU clock helper via DT overlay and clock readback.")
+    py::class_<vp::NpuClock>(m, "NpuClock", "RV1106 clock status. Managed firmware uses tune_npu() for validated changes.")
         .def(py::init<>())
         .def("status", &vp::NpuClock::status,
              "Reads assigned/runtime NPU clock status.")
         .def("supported_rates_hz", &vp::NpuClock::supported_rates_hz,
-             "Returns conservative validated NPU rates in Hz.")
+             "Returns available clock mux rates in Hz, or legacy DT options on older firmware.")
         .def("supported_rates_mhz", &vp::NpuClock::supported_rates_mhz,
-             "Returns conservative validated NPU rates in MHz.")
+             "Returns available clock mux rates in MHz, or legacy DT options on older firmware.")
         .def("list_overlays", &vp::NpuClock::list_overlays,
              "prefix"_a = "visiong_npuclk_",
              "Lists active DT overlays with the given prefix.")

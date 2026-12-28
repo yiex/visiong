@@ -13,7 +13,6 @@ EXPECTED_PRESENT = [
     ROOT / "CMakeLists.txt",
     ROOT / "build.sh",
     ROOT / "README.md",
-    ROOT / "3rdparty/opencv/lib/cmake/opencv4/OpenCVConfig.cmake",
     ROOT / "cmake/rv1106_toolchain.cmake",
     ROOT / "3rdparty/media-server/LICENSE",
     ROOT / "3rdparty/apriltag/LICENSE",
@@ -21,8 +20,6 @@ EXPECTED_PRESENT = [
     ROOT / "3rdparty/pybind11/LICENSE",
     ROOT / "3rdparty/quirc/LICENSE",
     ROOT / "3rdparty/stb/LICENSE",
-    ROOT / "3rdparty/target_python/include/python3.11/Python.h",
-    ROOT / "3rdparty/target_python/lib/libpython3.11.so",
     ROOT / "src/core/Camera.cpp",
     ROOT / "src/modules/DisplayRTSP.cpp",
     ROOT / "src/npu/NPU.cpp",
@@ -38,21 +35,27 @@ EXPECTED_PRESENT = [
     ROOT / "src/modules/internal/mpp_encoder_backend.cpp",
     ROOT / "src/modules/internal/ive_memory.h",
     ROOT / "src/modules/internal/gui_nuklear_config.h",
-    ROOT / "src/modules/internal/gui_nuklear_style.h",
+    ROOT / "src/modules/internal/font_atlas.cpp",
+    ROOT / "src/modules/internal/gui_font.h",
     ROOT / "src/modules/internal/gui_command_renderer.h",
     ROOT / "src/modules/internal/gui_command_renderer.cpp",
-    ROOT / "src/modules/internal/gui_manager_impl.h",
-    ROOT / "src/modules/internal/gui_manager_input.cpp",
-    ROOT / "src/modules/internal/gui_manager_widgets.cpp",
-    ROOT / "src/modules/GUIManagerApi.cpp",
-    ROOT / "src/modules/GUIManagerBridge.cpp",
-    ROOT / "src/modules/GUIManagerCompat.cpp",
+    ROOT / "src/modules/internal/gui_touch_input.h",
+    ROOT / "src/modules/internal/gui_touch_input.cpp",
+    ROOT / "src/modules/internal/gui_touch_panel.h",
+    ROOT / "src/modules/internal/gui_touch_panel.cpp",
+    ROOT / "include/visiong/modules/TouchGUI.h",
+    ROOT / "src/modules/TouchGUI.cpp",
+    ROOT / "src/modules/internal/gui_vision.cpp",
+    ROOT / "src/modules/internal/gui_controls.cpp",
     ROOT / "src/common/internal/dma_alloc.h",
     ROOT / "src/c_compat/include/http-reason.h",
     ROOT / "3rdparty/apriltag/CMakeLists.txt",
     ROOT / "3rdparty/apriltag/apriltag.c",
     ROOT / "3rdparty/apriltag/tag36h11.c",
     ROOT / "3rdparty/quirc/CMakeLists.txt",
+    ROOT / "3rdparty/quirc/lib/quirc.c",
+    ROOT / "3rdparty/quirc/lib/quirc.h",
+    ROOT / "src/core/internal/vg_clock_uapi.h",
     ROOT / "3rdparty/media-server/libflv/source/flv-muxer.c",
     ROOT / "scripts/audit_source_release.py",
     ROOT / "scripts/audit_dependency_policy.py",
@@ -148,6 +151,18 @@ ALLOWED_TOP_LEVEL = {
     "scripts",
     "src",
 }
+
+# The distributable source tree intentionally excludes prebuilt target dependencies.
+if sys.argv[1:] == ["--source-only"]:
+    EXPECTED_ABSENT.extend([ROOT / "3rdparty/opencv", ROOT / "3rdparty/target_python"])
+elif sys.argv[1:]:
+    sys.exit("usage: audit_build_inputs.py [--source-only]")
+else:
+    EXPECTED_PRESENT.extend([
+        ROOT / "3rdparty/opencv/lib/cmake/opencv4/OpenCVConfig.cmake",
+        ROOT / "3rdparty/target_python/include/python3.11/Python.h",
+        ROOT / "3rdparty/target_python/lib/libpython3.11.so",
+    ])
 
 problems: list[str] = []
 for path in EXPECTED_PRESENT:

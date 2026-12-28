@@ -16,6 +16,8 @@ class TouchDevice {
 public:
     virtual ~TouchDevice() = default;
 
+    // Distinguish a broken/cancelled sample from a deliberate lift. No vtable change.
+    bool sample_cancelled() const;
     virtual void release() = 0;
     virtual bool is_pressed() = 0;
     virtual std::vector<TouchPoint> get_touch_points() = 0;
@@ -37,6 +39,7 @@ public:
     void configure_geometry(int original_width, int original_height, int rotation_degrees) override;
 
 private:
+    friend class TouchDevice;
     struct Impl;
     std::unique_ptr<Impl> m_impl;
 };
@@ -59,6 +62,7 @@ public:
     void configure_geometry(int original_width, int original_height, int rotation_degrees) override;
 
 private:
+    friend class TouchDevice;
     struct Impl;
     std::unique_ptr<Impl> m_impl;
 };
@@ -77,6 +81,7 @@ public:
     void configure_geometry(int original_width, int original_height, int rotation_degrees) override;
 
 private:
+    friend class TouchDevice;
     struct Impl;
     std::unique_ptr<Impl> m_impl;
 };

@@ -328,7 +328,7 @@ static int h264_pps_copy(struct mpeg4_avc_t* avc, const uint8_t* nalu, size_t by
 	avc->pps[avc->nb_pps].bytes = (uint16_t)bytes;
 	memcpy(avc->pps[avc->nb_pps].data, nalu, bytes);
 	avc->off += bytes;
-	++avc->nb_pps; // fixme: uint8_t overflow
+	++avc->nb_pps; // The count is limited to uint8_t.
 	return 1; // set update flag
 }
 

@@ -3,6 +3,8 @@
 #include "visiong/core/BufferStateMachine.h"
 #include "visiong/core/RgaHelper.h"
 #include "core/internal/rga_utils.h"
+#include "core/internal/blob_bounds.h"
+#include "core/internal/pixel_layout.h"
 #include "visiong/common/build_config.h"
 #include "visiong/common/pixel_format.h"
 #if VISIONG_WITH_IVE
@@ -33,6 +35,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <numeric>
@@ -433,174 +436,170 @@ std::vector<Blob> ImageBuffer::find_blobs(
     std::vector<Blob> found_blobs;
     if (!is_valid()) return found_blobs;
 
-    ImageBuffer roi_img_buf_owner;
-    const ImageBuffer* processing_buf = this;
-    int roi_x_offset = 0, roi_y_offset = 0;
-
-    bool use_roi_flag = (std::get<2>(roi_tuple) > 0 && std::get<3>(roi_tuple) > 0);
-    if (use_roi_flag) {
-        try {
-            roi_img_buf_owner = this->crop(roi_tuple);
-            processing_buf = &roi_img_buf_owner;
-            roi_x_offset = std::get<0>(roi_tuple);
-            roi_y_offset = std::get<1>(roi_tuple);
-        } catch (const std::exception& e) {
-            throw std::runtime_error("find_blobs: ROI crop failed: " + std::string(e.what()));
+    if (thresholds.empty()) return found_blobs;
+    const bool gray = format == visiong::kGray8Format;
+    const bool hsv = format == visiong::kHsv888Format;
+    if (hsv && mode != 0) throw std::invalid_argument("HSV888 requires mode=0 in find_blobs");
+    const bool roi = std::get<2>(roi_tuple) > 0 && std::get<3>(roi_tuple) > 0;
+    ImageBuffer owned_crop;
+    const ImageBuffer* image = this;
+    int x0 = 0, y0 = 0, w = width, h = height;
+    int view_x = 0, view_y = 0;
+    if (roi) {
+        std::tie(x0, y0, w, h) = roi_tuple;
+        if (gray || hsv) {
+            // Both are directly addressable. In particular an odd grayscale
+            // ROI does not need an even-aligned YUV crop or another DMA image.
+            if (x0 < 0 || y0 < 0 || w > width - x0 || h > height - y0)
+                throw std::invalid_argument("find_blobs: ROI outside image");
+            view_x = x0;
+            view_y = y0;
+        } else {
+            owned_crop = crop(roi_tuple);
+            image = &owned_crop;
+            w = image->width;
+            h = image->height;
+            x0 &= ~1;
+            y0 &= ~1;
         }
     }
 
-    int w = processing_buf->width;
-    int h = processing_buf->height;
-    std::vector<uint8_t> mask_data(w * h);
-
-    constexpr PIXEL_FORMAT_E GRAY8 = visiong::kGray8Format;
-    if (processing_buf->format == GRAY8) {
-        if (thresholds.size() != 1) return found_blobs;
-        int g_lo = std::get<0>(thresholds[0]), g_hi = std::get<1>(thresholds[0]);
-        uint8_t gray_low  = static_cast<uint8_t>(std::max(0, std::min(255, g_lo)));
-        uint8_t gray_high = static_cast<uint8_t>(std::max(0, std::min(255, g_hi)));
-        if (gray_low > gray_high) std::swap(gray_low, gray_high);
-
-        threshold_grayscale_in_range(mask_data.data(), (const uint8_t*)processing_buf->get_data(), w * h, gray_low, gray_high, false);
-        if (invert)
-            for (size_t i = 0; i < (size_t)(w * h); i++) mask_data[i] = 255u - mask_data[i];
-
-        cv::Mat final_mask(h, w, CV_8UC1, mask_data.data());
-        if (erode_size > 0 || dilate_size > 0) {
-            if (erode_size == 3 || erode_size == 5) {
-                cv::Mat ke = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(erode_size, erode_size));
-                cv::erode(final_mask, final_mask, ke);
-            }
-            if (dilate_size == 3 || dilate_size == 5) {
-                cv::Mat kd = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(dilate_size, dilate_size));
-                cv::dilate(final_mask, final_mask, kd);
-            }
-        }
-
+    auto collect = [&](const cv::Mat& mask, unsigned code) {
+        const auto box = visiong::analysis::active_blocks(mask.data, w, h, mask.step[0]);
+        if (box.empty()) return;
+        const cv::Rect region(box.left, box.top, box.right - box.left, box.bottom - box.top);
+        if (region.area() < area_threshold_val) return;
         std::vector<std::vector<cv::Point>> contours;
-        cv::findContours(final_mask, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
+        // Keep all points in the original mask coordinates, including moments.
+        cv::findContours(mask(region), contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE, region.tl());
         for (const auto& contour : contours) {
-            double pixels = cv::contourArea(contour);
-            cv::Rect rect = cv::boundingRect(contour);
+            const double pixels = cv::contourArea(contour);
+            const cv::Rect rect = cv::boundingRect(contour);
             if (pixels < pixels_threshold_val || rect.area() < area_threshold_val) continue;
-            cv::Moments m = cv::moments(contour);
-            int cx = (m.m00 == 0) ? (rect.x + rect.width / 2) : static_cast<int>(m.m10 / m.m00);
-            int cy = (m.m00 == 0) ? (rect.y + rect.height / 2) : static_cast<int>(m.m01 / m.m00);
-            found_blobs.emplace_back(rect.x + roi_x_offset, rect.y + roi_y_offset, rect.width, rect.height,
-                                    cx + roi_x_offset, cy + roi_y_offset, static_cast<int>(pixels), 1u);
+            const cv::Moments m = cv::moments(contour);
+            const int cx = (m.m00 == 0) ? (rect.x + rect.width / 2) : static_cast<int>(m.m10 / m.m00);
+            const int cy = (m.m00 == 0) ? (rect.y + rect.height / 2) : static_cast<int>(m.m01 / m.m00);
+            found_blobs.emplace_back(rect.x + x0, rect.y + y0, rect.width, rect.height,
+                                     cx + x0, cy + y0, static_cast<int>(pixels), code);
         }
+    };
+
+    auto software_morph = [&](cv::Mat& mask) {
+        if (erode_size == 3 || erode_size == 5)
+            cv::erode(mask, mask, cv::getStructuringElement(cv::MORPH_RECT, cv::Size(erode_size, erode_size)));
+        if (dilate_size == 3 || dilate_size == 5)
+            cv::dilate(mask, mask, cv::getStructuringElement(cv::MORPH_RECT, cv::Size(dilate_size, dilate_size)));
+    };
+
+#if VISIONG_WITH_IVE
+    auto collect_ive = [&](IVE& ive, ImageBuffer mask, unsigned code) {
+        if (erode_size > 0) mask = ive.erode(mask, erode_size);
+        if (dilate_size > 0) mask = ive.dilate(mask, dilate_size);
+        visiong::bufstate::prepare_cpu_read(mask);
+        collect(cv::Mat(h, w, CV_8UC1, mask.get_data(), mask.w_stride), code);
+    };
+    const char* dma_env = std::getenv("VISIONG_IVE_DMA");
+    const bool use_dma = (!dma_env || std::strcmp(dma_env, "0") != 0) &&
+                         w >= 64 && h >= 32 && w <= 4096 && h <= 4096;
+#endif
+    if (gray) {
+        if (thresholds.size() != 1) return found_blobs;
+        int low = std::clamp(std::get<0>(thresholds[0]), 0, 255);
+        int high = std::clamp(std::get<1>(thresholds[0]), 0, 255);
+        if (low > high) std::swap(low, high);
+        const visiong::PixelLayout layout(width, height, 8, w_stride, h_stride, get_size());
+#if VISIONG_WITH_IVE
+        // The 256-entry hardware map handles inclusive ranges, 0/255, and
+        // inversion without special cases. Keep short CPU-only scans on NEON.
+        const auto valid_kernel = [](int n) { return n == 0 || n == 3 || n == 5; };
+        if (use_dma && !roi && is_dma() && get_mb_blk() != MB_INVALID_HANDLE &&
+            (erode_size || dilate_size) && valid_kernel(erode_size) && valid_kernel(dilate_size)) {
+            std::vector<uint8_t> lut(256, invert ? 255 : 0);
+            std::fill(lut.begin() + low, lut.begin() + high + 1, invert ? 0 : 255);
+            auto& ive = IVE::get_instance();
+            collect_ive(ive, ive.map(*this, lut), 1);
+            return found_blobs;
+        }
+#endif
+        visiong::bufstate::prepare_cpu_read(*this);
+        cv::Mat mask(h, w, CV_8UC1);
+        const auto* data = static_cast<const uint8_t*>(get_data()) + size_t(view_y) * layout.pitch + view_x;
+        for (int y = 0; y < h; ++y)
+            threshold_grayscale_in_range(mask.ptr(y), data + size_t(y) * layout.pitch, w, low, high, invert);
+        software_morph(mask);
+        collect(mask, 1);
         return found_blobs;
     }
 
-    ImageBuffer color_space_buf;
-    cv::Mat lab_mat;
-    bool use_custom_pipeline = (mode == 0);
-
-    if (mode == 0) {
+    ImageBuffer converted;
+    cv::Mat color;
+    auto packed_view = [](const ImageBuffer& pixels) {
+        const visiong::PixelLayout layout(pixels.width, pixels.height, 24, pixels.w_stride, pixels.h_stride,
+                                           pixels.get_size());
+        visiong::bufstate::prepare_cpu_read(pixels);
+        return cv::Mat(pixels.height, pixels.width, CV_8UC3, const_cast<void*>(pixels.get_data()), layout.pitch);
+    };
+    if (hsv) {
+        color = packed_view(*image)(cv::Rect(view_x, view_y, w, h));
 #if VISIONG_WITH_IVE
-        if (processing_buf->format == RK_FMT_YUV420SP || processing_buf->format == RK_FMT_YUV420SP_VU) {
-            auto& ive = IVE::get_instance();
-            color_space_buf = ive.yuv_to_hsv(*processing_buf, true);
-        } else
+    } else if (mode == 0 && visiong::is_yuv420sp_format(image->format)) {
+        converted = IVE::get_instance().yuv_to_hsv(*image, true);
+        color = packed_view(converted);
 #endif
-        {
-            // Fall back to OpenCV HSV conversion when IVE is unavailable.
-            // 当 IVE 不可用时，回退到 OpenCV 的 HSV 转换路径。
-            const ImageBuffer& bgr = processing_buf->get_bgr_version();
-            visiong::bufstate::prepare_cpu_read(bgr);
-            cv::Mat bgr_mat(
-                bgr.height,
-                bgr.width,
-                CV_8UC3,
-                const_cast<void*>(bgr.get_data()),
-                static_cast<size_t>(bgr.w_stride) * 3);
-            cv::Mat hsv_mat;
-            cv::cvtColor(bgr_mat, hsv_mat, cv::COLOR_BGR2HSV_FULL);
-            const size_t size = hsv_mat.total() * hsv_mat.elemSize();
-            std::vector<unsigned char> data(hsv_mat.data, hsv_mat.data + size);
-            color_space_buf = ImageBuffer(hsv_mat.cols, hsv_mat.rows, RK_FMT_RGB888, std::move(data));
-        }
     } else {
-        const ImageBuffer& bgr = processing_buf->get_bgr_version();
-        visiong::bufstate::prepare_cpu_read(bgr);
-        cv::Mat bgr_mat(
-            bgr.height,
-            bgr.width,
-            CV_8UC3,
-            const_cast<void*>(bgr.get_data()),
-            static_cast<size_t>(bgr.w_stride) * 3);
-
-        cv::cvtColor(bgr_mat, lab_mat, cv::COLOR_BGR2Lab);
+        const cv::Mat bgr = packed_view(image->get_bgr_version());
+        cv::cvtColor(bgr, color, mode == 0 ? cv::COLOR_BGR2HSV_FULL : cv::COLOR_BGR2Lab);
     }
 
-    unsigned int current_threshold_bit_code = 1;
-
-    for (const auto& th : thresholds) {
-        if (use_custom_pipeline) {
-            threshold_hsv_pipeline(mask_data.data(), (const uint8_t*)color_space_buf.get_data(), 
-                                   w * h,
-                                   (uint8_t)std::get<0>(th), (uint8_t)std::get<1>(th), // H
-                                   (uint8_t)std::get<2>(th), (uint8_t)std::get<3>(th), // S
-                                   (uint8_t)std::get<4>(th), (uint8_t)std::get<5>(th), // V
-                                   invert);
-        } else {
-            cv::Scalar lower_b(std::get<0>(th), std::get<2>(th), std::get<4>(th));
-            cv::Scalar upper_b(std::get<1>(th), std::get<3>(th), std::get<5>(th));
-
-            cv::Mat mask_mat(h, w, CV_8UC1, mask_data.data());
-            
-            cv::inRange(lab_mat, lower_b, upper_b, mask_mat);
-            if (invert) cv::bitwise_not(mask_mat, mask_mat);
-        }
-
-        if (erode_size > 0 || dilate_size > 0) {
+    const bool morph = erode_size > 0 || dilate_size > 0;
+    cv::Mat mask;
 #if VISIONG_WITH_IVE
-            auto& ive = IVE::get_instance();
-            ImageBuffer mask_buf(
-                w,
-                h,
-                visiong::kGray8Format,
-                mask_data.data(),
-                mask_data.size(),
-                nullptr);
-
-            if (erode_size > 0) mask_buf = ive.erode(mask_buf, erode_size);
-            if (dilate_size > 0) mask_buf = ive.dilate(mask_buf, dilate_size);
-
-            if (mask_buf.get_data() != mask_data.data()) {
-                memcpy(mask_data.data(), mask_buf.get_data(), static_cast<size_t>(w * h));
+    // Threshold directly into a cached MMZ surface for the first RVE pass.
+    // A single private worker scratch is sufficient: IVE calls finish in order.
+    thread_local ImageBuffer scratch;
+    if (morph && use_dma) {
+        if (scratch.width != w || scratch.height != h) {
+            scratch = {};
+            scratch = allocate_dma(w, h, visiong::kGray8Format, true);
+        }
+        mask = cv::Mat(h, w, CV_8UC1, scratch.get_data(), scratch.w_stride);
+    } else
+#endif
+    {
+        mask.create(h, w, CV_8UC1);
+    }
+    unsigned current_threshold_bit_code = 1;
+    for (const auto& th : thresholds) {
+#if VISIONG_WITH_IVE
+        if (morph && use_dma)
+            visiong::bufstate::prepare_cpu_write(scratch, visiong::bufstate::AccessIntent::Overwrite);
+#endif
+        if (mode == 0) {
+            for (int y = 0; y < h; ++y)
+                threshold_hsv_pipeline(mask.ptr(y), color.ptr(y), w,
+                                       std::get<0>(th), std::get<1>(th), std::get<2>(th),
+                                       std::get<3>(th), std::get<4>(th), std::get<5>(th), invert);
+        } else {
+            const cv::Scalar lower(std::get<0>(th), std::get<2>(th), std::get<4>(th));
+            const cv::Scalar upper(std::get<1>(th), std::get<3>(th), std::get<5>(th));
+            cv::inRange(color, lower, upper, mask);
+            if (invert) cv::bitwise_not(mask, mask);
+        }
+        if (morph) {
+#if VISIONG_WITH_IVE
+            if (use_dma) {
+                visiong::bufstate::mark_cpu_write(scratch);
+                collect_ive(IVE::get_instance(), scratch, current_threshold_bit_code);
+            } else {
+                ImageBuffer external(w, h, visiong::kGray8Format, mask.data, mask.total(), nullptr);
+                collect_ive(IVE::get_instance(), std::move(external), current_threshold_bit_code);
             }
 #else
-            // Keep blob morphology available even in slim builds without IVE.
-            // 即便在不含 IVE 的精简构建中，也保留 blob 形态学处理能力。
-            cv::Mat final_mask(h, w, CV_8UC1, mask_data.data());
-            if (erode_size > 0) {
-                cv::Mat kernel = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(erode_size, erode_size));
-                cv::erode(final_mask, final_mask, kernel);
-            }
-            if (dilate_size > 0) {
-                cv::Mat kernel = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(dilate_size, dilate_size));
-                cv::dilate(final_mask, final_mask, kernel);
-            }
+            software_morph(mask);
+            collect(mask, current_threshold_bit_code);
 #endif
-        }
-
-        cv::Mat final_mask(h, w, CV_8UC1, mask_data.data());
-        std::vector<std::vector<cv::Point>> contours;
-        cv::findContours(final_mask, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
-        
-        for (const auto& contour : contours) {
-            double pixels = cv::contourArea(contour);
-            cv::Rect rect = cv::boundingRect(contour);
-            
-            if (pixels < pixels_threshold_val || rect.area() < area_threshold_val) continue;
-            
-            cv::Moments m = cv::moments(contour);
-            int cx = (m.m00 == 0) ? (rect.x + rect.width / 2) : static_cast<int>(m.m10 / m.m00);
-            int cy = (m.m00 == 0) ? (rect.y + rect.height / 2) : static_cast<int>(m.m01 / m.m00);
-            
-            found_blobs.emplace_back(rect.x + roi_x_offset, rect.y + roi_y_offset, rect.width, rect.height,
-                                     cx + roi_x_offset, cy + roi_y_offset, static_cast<int>(pixels), current_threshold_bit_code);
+        } else {
+            collect(mask, current_threshold_bit_code);
         }
         current_threshold_bit_code <<= 1;
     }
@@ -623,10 +622,15 @@ std::vector<Blob> ImageBuffer::find_blobs(
                         cv::Rect original_r1(found_blobs[i].x, found_blobs[i].y, found_blobs[i].w, found_blobs[i].h);
                         cv::Rect union_rect = original_r1 | r2;
                         
-                        double total_pixels = found_blobs[i].pixels + found_blobs[j].pixels;
-                        found_blobs[i].cx = (found_blobs[i].cx * found_blobs[i].pixels + found_blobs[j].cx * found_blobs[j].pixels) / total_pixels;
-                        found_blobs[i].cy = (found_blobs[i].cy * found_blobs[i].pixels + found_blobs[j].cy * found_blobs[j].pixels) / total_pixels;
-                        found_blobs[i].pixels = total_pixels;
+                        const double total = double(found_blobs[i].pixels) + found_blobs[j].pixels;
+                        auto center = [&](int a, int b) {
+                            return total > 0 ? int((double(a) * found_blobs[i].pixels +
+                                                    double(b) * found_blobs[j].pixels) / total)
+                                             : int((int64_t(a) + b) / 2);
+                        };
+                        found_blobs[i].cx = center(found_blobs[i].cx, found_blobs[j].cx);
+                        found_blobs[i].cy = center(found_blobs[i].cy, found_blobs[j].cy);
+                        found_blobs[i].pixels = int(std::min(total, double(std::numeric_limits<int>::max())));
                         found_blobs[i].x = union_rect.x;
                         found_blobs[i].y = union_rect.y;
                         found_blobs[i].w = union_rect.width;
@@ -846,10 +850,11 @@ std::vector<Circle> ImageBuffer::find_circles(const std::tuple<int, int, int, in
     cv::Mat gray_mat = image_buffer_to_gray_mat_view(*processing_buf);
     if (gray_mat.empty()) return found_circles_list;
 
-    cv::GaussianBlur(gray_mat, gray_mat, cv::Size(5, 5), 2, 2);
+    cv::Mat filtered;
+    cv::GaussianBlur(gray_mat, filtered, cv::Size(5, 5), 2, 2);
     
     std::vector<cv::Vec3f> hough_circles;
-    cv::HoughCircles(gray_mat, hough_circles, cv::HOUGH_GRADIENT,
+    cv::HoughCircles(filtered, hough_circles, cv::HOUGH_GRADIENT,
                      1,
                      gray_mat.rows / 8,
                      canny_high_thresh,

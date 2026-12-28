@@ -49,8 +49,9 @@ for entry in "${PUBLIC_TOP_LEVEL[@]}"; do
     cp -a "${REPO_ROOT}/${entry}" "${STAGE_DIR}/"
 done
 
+python3 -B "${SCRIPT_DIR}/source_inputs.py" "${STAGE_DIR}"
 find "${STAGE_DIR}" -name '*.zip' -type f -delete
-find "${STAGE_DIR}" -name '*.log' -type f -delete
+find "${STAGE_DIR}" -type f \( -name '*.log' -o -name '*.pyc' \) -delete
 find "${STAGE_DIR}/3rdparty/media-server" -type f \
     \( -name '*.vcxproj' -o -name '*.vcxproj.filters' -o -name 'Android.mk' -o -name 'Makefile' -o -name 'version.ver' \) \
     -delete || true
@@ -58,9 +59,9 @@ find "${STAGE_DIR}/3rdparty/media-server" -type d \
     \( -name '*.xcodeproj' -o -name '*.xcworkspace' -o -name test -o -name tests -o -name demo \) \
     -prune -exec rm -rf {} + || true
 
-python3 "${STAGE_DIR}/scripts/audit_build_inputs.py"
 rm -rf "${STAGE_DIR}/3rdparty/target_python"
 rm -rf "${STAGE_DIR}/3rdparty/opencv"
+python3 -B "${STAGE_DIR}/scripts/audit_build_inputs.py" --source-only
 
 mkdir -p "$(dirname "${OUT_PATH}")"
 (
@@ -68,6 +69,6 @@ mkdir -p "$(dirname "${OUT_PATH}")"
     rm -f "${OUT_PATH}"
     zip -r "${OUT_PATH}" visiong >/dev/null
 )
-python3 "${STAGE_DIR}/scripts/audit_source_release.py" "${OUT_PATH}"
+python3 -B "${STAGE_DIR}/scripts/audit_source_release.py" "${OUT_PATH}"
 
 echo "Source release created: ${OUT_PATH}"

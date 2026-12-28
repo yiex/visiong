@@ -277,13 +277,13 @@ YOLO_NEON_ALWAYS_INLINE int nms_topk_classwise_xywh_neon(
             const float yi1 = sy1[(size_t)i];
             const float xi2 = sx2[(size_t)i];
             const float yi2 = sy2[(size_t)i];
-            const float ai = sarea[(size_t)i];
+            const float area_i = sarea[(size_t)i];
 
             const float32x4_t vxi1 = vdupq_n_f32(xi1);
             const float32x4_t vyi1 = vdupq_n_f32(yi1);
             const float32x4_t vxi2 = vdupq_n_f32(xi2);
             const float32x4_t vyi2 = vdupq_n_f32(yi2);
-            const float32x4_t vai = vdupq_n_f32(ai);
+            const float32x4_t vai = vdupq_n_f32(area_i);
 
             int j = i + 1;
             for (; j + 4 <= len; j += 4) {
@@ -331,7 +331,7 @@ YOLO_NEON_ALWAYS_INLINE int nms_topk_classwise_xywh_neon(
                 const float w = std::max(0.0f, (xx2 - xx1 + 1.0f));
                 const float h = std::max(0.0f, (yy2 - yy1 + 1.0f));
                 const float inter = w * h;
-                const float uni = ai + sarea[(size_t)j] - inter;
+                const float uni = area_i + sarea[(size_t)j] - inter;
                 const float iou = (uni > 0.0f) ? (inter / uni) : 0.0f;
                 if (iou > nms_threshold) suppressed[(size_t)j] = 1;
             }

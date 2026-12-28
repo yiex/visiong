@@ -7,6 +7,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <stdexcept>
 #include <cstring>
 
 #include <rknn_api.h>
@@ -21,7 +22,7 @@ static unsigned char* load_model(const char* filename, int* model_size)
     }
     std::fseek(fp, 0, SEEK_END);
     const long file_len = std::ftell(fp);
-    if (file_len < 0)
+    if (file_len <= 0)
     {
         NN_LOG_ERROR("ftell %s fail!", filename);
         std::fclose(fp);
@@ -79,8 +80,7 @@ static rknn_tensor_format rknn_layout_convert(tensor_layout_e fmt)
     case NN_TENSOR_NHWC:
         return RKNN_TENSOR_NHWC;
     default:
-        NN_LOG_ERROR("unsupported nn layout: %d\n", fmt);
-        std::exit(1);
+        throw std::invalid_argument("NanoTrack: unsupported nn layout");
     }
 }
 
@@ -95,8 +95,7 @@ static rknn_tensor_type rknn_type_convert(tensor_datatype_e type)
     case NN_TENSOR_FLOAT:
         return RKNN_TENSOR_FLOAT32;
     default:
-        NN_LOG_ERROR("unsupported nn type: %d\n", type);
-        std::exit(1);
+        throw std::invalid_argument("NanoTrack: unsupported nn type");
     }
 }
 
@@ -113,13 +112,22 @@ static tensor_datatype_e rknn_type_convert(rknn_tensor_type type)
     case RKNN_TENSOR_FLOAT16:
         return NN_TENSOR_FLOAT16;
     default:
-        NN_LOG_ERROR("unsupported rknn type: %d\n", type);
-        std::exit(1);
+        throw std::invalid_argument("NanoTrack: unsupported rknn type");
     }
 }
 
 static tensor_attr_s rknn_tensor_attr_convert(const rknn_tensor_attr& attr)
 {
+    if (attr.n_dims != g_max_num_dims || attr.dims[0] != 1)
+        throw std::invalid_argument("NanoTrack requires four-dimensional tensors with batch size one");
+    uint32_t count = 1;
+    for (uint32_t i = 0; i < attr.n_dims; ++i) {
+        if (!attr.dims[i] || attr.dims[i] > attr.n_elems / count)
+            throw std::invalid_argument("NanoTrack: invalid tensor dimensions");
+        count *= attr.dims[i];
+    }
+    if (count != attr.n_elems || count > UINT32_MAX / sizeof(float))
+        throw std::invalid_argument("NanoTrack: inconsistent tensor size");
     tensor_attr_s shape{};
     shape.n_dims = attr.n_dims;
     shape.index = attr.index;

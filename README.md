@@ -3,6 +3,15 @@
 
 # VisionG
 
+**1.3.1 · [更新与迁移](docs/CHANGES_1_3_1.md)**　旧 GUI 需要迁移，C++ 应用需重新编译。请成对更新 Python 包装和原生扩展。
+
+[板端接口和实测数据](docs/HW_ACCEL_RV1106.md) 说明了相机、ISP 和加速路径。默认 `sensor_mode="auto"` 保留全幅视场，按输出比例取景。需要高速开窗时显式选择 `sensor_mode="window"` 或指定档位。HDR 和原内核沿用全幅 IQ。
+
+- [图片和视频输入](docs/MEDIA_INPUT.md) 用 VigIDE 从电脑逐帧送图，复现相同的输入和时间线。
+- [触屏界面与键盘](docs/GUI_TOUCH.md) 包含 37 个组件，支持原图框选、点选、直方图、双端滑杆、虚拟列表和 VigIDE 模拟触摸。可直接运行[视觉调试示例](examples/gui_vision.py)。
+- [逐板测试 NPU 频率](docs/NPU_CLOCK.md) 可测量细分档，校验张量输出，选择和保存当前板子的设置。可用触屏或 VigIDE 操作。
+- [YOLO11n 姿态与实例分割](docs/YOLO11_RV1106.md) 说明 320 和 640 模型、掩膜、关节点、测量与导出方法。
+
 [简体中文](#zh-cn) | [English](#english)
 
 VisionG 是一个面向 Rockchip RV1103 / RV1106 设备的、以 Python 为优先接口的计算机视觉运行时。
@@ -11,21 +20,17 @@ VisionG 是一个面向 Rockchip RV1103 / RV1106 设备的、以 Python 为优�
 
 项目许可证：GNU LGPL-3.0-or-later。
 
-## 项目起源
+## 支持的开发板
 
-**visiong** 库和我另一个开源硬件项目 **VisionG_SE** 以及 VS Code 插件库中名为 **vigide** 的项目均为我毕设的组成部分：
-
-- VisionG_SE 硬件开源链接：<https://oshwhub.com/salieri_coin/visiong_se>
-
-由于电赛时，K210 给我留下的阴影太大，同时受到 MaixCAM 的启发，于是打算做一款便宜且易用的 AI 视觉开发板。
-
-visiong 库并未进行功能限制、绑定和收费。任何使用了 Luckfox SDK 所生成的固件、且未大改 `/oem` 文件夹、
-并携带 Python 3.11 的 RV1103 / RV1106 开发板，均可使用 visiong 库和 vigide 插件。
+VisionG 与开源硬件 **VisionG_SE**、VS Code 插件 **VigIDE** 配套使用。
+其他 RV1103 / RV1106 开发板可使用 Luckfox SDK 构建的固件，保留 `/oem` 提供的运行库，并安装 Python 3.11。
+具体功能取决于板上的传感器、驱动与运行库版本。
 
 ## VisionG 提供什么
 
 - 摄像头采集，支持 YUV、RGB/BGR、灰度输出
 - JPEG、RTSP、HTTP-FLV、HTTP-MJPEG、Framebuffer、UDP 等显示/传输路径
+- [USB 逐帧预览与脚本命令](docs/USB.md)，需配套 VisionG USB 固件
 - 硬件加速的格式转换、缩放、裁切、letterbox、绘制等图像操作
 - Rockchip NPU 的 Python 封装与后处理辅助
 - [IVE 硬件图像处理与运动分析](docs/IVE.md)
@@ -33,7 +38,7 @@ visiong 库并未进行功能限制、绑定和收费。任何使用了 Luckfox 
 
 ## 开发板上 Python 部署方式
 
-如果你只需要在板端用 Python，直接把下面两个文件放到：
+板端 Python 应用只需将以下两个文件复制到对应的模块目录。
 
 ```text
 /usr/lib/python3.11/site-packages
@@ -75,6 +80,7 @@ VisionG 使用到的最小 OpenCV 子集已经静态链接进 `_visiong.so`，
 ```bash
 sudo apt-get update
 sudo apt-get install -y \
+  bc bison flex gcc libssl-dev python3 \
   cmake \
   ninja-build \
   unzip \
@@ -82,26 +88,9 @@ sudo apt-get install -y \
   git
 ```
 
-## 构建依赖目录说明
+## 准备构建依赖
 
-`/opt/visiong-stage` 不是仓库自带目录，也不是一个空目录就可以直接使用。
-
-它应该是一个**预先整理好的依赖 staging 目录**，用于给 VisionG 构建过程提供所需的头文件、库文件、
-CMake 配置以及其他必要的依赖内容。这个目录通常由下面这些依赖整理而来：
-
-- Luckfox SDK
-- RKNN Toolkit2
-- librga
-
-也就是说，`build.sh` 里的：
-
-```bash
---deps-root /opt/visiong-stage
-```
-
-指向的不是任意目录，而是一个已经准备好的依赖根目录。
-
-## 如何准备 `/opt/visiong-stage`
+`scripts/stage_release_deps.sh` 将 Luckfox SDK、RKNN Toolkit2 和 librga 的头文件、库与 CMake 配置整理到 `_stage`。完成后使用 `--deps-root` 指向该目录。
 
 先拉取依赖仓库：
 
@@ -120,37 +109,22 @@ git clone --depth=1 --branch main \
 
 ```bash
 ./scripts/stage_release_deps.sh \
-  --out /opt/visiong-stage \
-  --luckfox-sdk _deps/luckfox-pico \
-  --rknn-toolkit2 _deps/rknn-toolkit2 \
-  --librga _deps/librga
-```
-
-执行完成后，`/opt/visiong-stage` 就可以作为 `build.sh` 的 `--deps-root` 来使用。
-
-如果你不希望写入 `/opt`，也可以使用项目内路径，例如：
-
-```bash
-./scripts/stage_release_deps.sh \
   --out "$PWD/_stage" \
   --luckfox-sdk _deps/luckfox-pico \
   --rknn-toolkit2 _deps/rknn-toolkit2 \
   --librga _deps/librga
 ```
 
-随后在构建时改为：
-
-```bash
-./build.sh --deps-root "$PWD/_stage"
-```
+仅编译库时，运行 `./build.sh --deps-root "$PWD/_stage" --no-package`。制作 SDK 压缩包还需编译配套的 `visiong_hw.ko`，完整命令见下文。
 
 ## 如何选择组件开关
 
-你可以直接修改 [release/release_components.cmake](release/release_components.cmake)，或者在 `build.sh` 里显式传参：
+可直接修改 [release/release_components.cmake](release/release_components.cmake)，或者在 `build.sh` 里显式传参：
 
 ```bash
 ./build.sh \
-  --deps-root /opt/visiong-stage \
+  --deps-root "$PWD/_stage" \
+  --no-package \
   --cmake-arg -DVISIONG_ENABLE_IVE=OFF \
   --cmake-arg -DVISIONG_ENABLE_NPU=ON \
   --cmake-arg -DVISIONG_ENABLE_GUI=OFF
@@ -169,6 +143,7 @@ git clone --depth=1 --branch main \
 ```bash
 sudo apt-get update
 sudo apt-get install -y \
+  bc bison flex gcc libssl-dev python3 \
   cmake \
   ninja-build \
   unzip \
@@ -197,8 +172,14 @@ git clone --depth=1 --branch main \
   --cmake-arg -DVISIONG_ENABLE_NPU=ON \
   --cmake-arg -DVISIONG_ENABLE_GUI=ON
 
+VISIONG_SDK_ROOT="$PWD/_deps/luckfox-pico" VISIONG_DEPS_ROOT="$PWD/_stage" \
+  ./scripts/build_visiong_hw_module.sh
+strip_tool=$(sed -n 's/^CMAKE_STRIP:FILEPATH=//p' build/CMakeCache.txt)
+"$strip_tool" --strip-debug drivers/visiong_hw/visiong_hw.ko
+cp drivers/visiong_hw/visiong_hw.ko build/
 mkdir -p dist
 ./scripts/create_release_archives.sh build dist visiong_cpp.zip visiong_python.zip
+python3 scripts/check_release_archives.py dist/visiong_cpp.zip dist/visiong_python.zip
 ```
 
 ## 编译输出
@@ -209,8 +190,8 @@ mkdir -p dist
 - `build/visiong.py`
 - `build/libvisiong.so`
 - `build/libvisiong.a`
-- `visiong_cpp.zip`
-- `visiong_python.zip`
+- `dist/visiong_cpp.zip`
+- `dist/visiong_python.zip`
 
 其中：
 
@@ -242,7 +223,7 @@ mkdir -p dist
 
 ## 致谢
 
-我想郑重感谢所有为 VisionG 提供过帮助的作者、维护者和项目。
+感谢为 VisionG 提供帮助的作者、维护者与开源项目。
 
 - 感谢 Rockchip 提供 RV1103 / RV1106 平台、媒体栈与 NPU 生态
 - 感谢 LuckfoxTECH 公开发布 Luckfox SDK、开发板支持内容和例程
@@ -277,6 +258,8 @@ mkdir -p dist
 
 [简体中文](#zh-cn) | [English](#english)
 
+**1.3.1 migration.** The new [touch API](docs/GUI_TOUCH.md) replaces GUIManager. Rebuild C++ consumers and install the matching Python wrapper and extension together. See the [migration guide](docs/CHANGES_1_3_1.md) for camera defaults and optional firmware features.
+
 VisionG is a Python-first computer-vision runtime for Rockchip RV1103 / RV1106 devices.
 It organizes camera capture, display output, image processing, Rockchip NPU inference,
 and several embedded-device helper capabilities into a Python API that is more practical
@@ -284,27 +267,17 @@ for on-board development and deployment.
 
 Project license: GNU LGPL-3.0-or-later.
 
-## Origin
+## Supported boards
 
-The `visiong` library, my other open-hardware project **VisionG_SE**, and the VS Code plugin project
-named **vigide** are all parts of my graduation project.
-
-- VisionG_SE hardware project: <https://oshwhub.com/salieri_coin/visiong_se>
-
-During the electronics contest, the K210 left too much of a negative impression on me.
-At the same time, MaixCAM inspired me, so I decided to build an AI vision board that is both cheap and easy to use.
-
-At the same time, the `visiong` library is not feature-gated and not charged.
-Any RV1103 / RV1106 development board can use VisionG and the vigide plugin as long as it:
-
-- uses firmware generated from the Luckfox SDK,
-- does not heavily modify the `/oem` directory,
-- provides Python 3.11 on the target.
+VisionG works with the **VisionG_SE** open hardware board and the **VigIDE** extension for VS Code.
+Other RV1103 and RV1106 boards can run VisionG with Luckfox SDK firmware, its `/oem` runtime libraries
+and Python 3.11. Available features depend on the sensor, drivers and runtime versions.
 
 ## What VisionG Provides
 
 - Camera capture with YUV, RGB/BGR, and grayscale output
 - Display and transport paths including JPEG, RTSP, HTTP-FLV, HTTP-MJPEG, framebuffer, and UDP
+- [USB JPEG preview and script commands](docs/USB.md) with VisionG USB firmware
 - Hardware-accelerated image operations such as format conversion, resize, crop, letterbox, and drawing
 - Python bindings for the Rockchip NPU plus post-processing helpers
 - [IVE hardware image processing and motion analysis](docs/IVE.md)
@@ -354,6 +327,7 @@ Example installation:
 ```bash
 sudo apt-get update
 sudo apt-get install -y \
+  bc bison flex gcc libssl-dev python3 \
   cmake \
   ninja-build \
   unzip \
@@ -361,30 +335,10 @@ sudo apt-get install -y \
   git
 ```
 
-## About the Dependency Staging Directory
+## Prepare the dependencies
 
-`/opt/visiong-stage` is not a directory that comes with this repository,
-and it is not something you can use by just creating an empty folder.
-
-It should be a **prepared dependency staging directory** that provides the headers,
-libraries, CMake files, and related materials required by the VisionG build.
-This staging directory is typically assembled from:
-
-- Luckfox SDK
-- RKNN Toolkit2
-- librga
-
-So when `build.sh` uses:
-
-```bash
---deps-root /opt/visiong-stage
-```
-
-that path is expected to point to a prepared dependency root, not an arbitrary directory.
-
-## How to Prepare `/opt/visiong-stage`
-
-First, fetch the dependency repositories:
+`scripts/stage_release_deps.sh` collects the headers, libraries and CMake files from Luckfox SDK,
+RKNN Toolkit2 and librga in `_stage`. Pass that directory to the build with `--deps-root`.
 
 ```bash
 git clone --depth=1 --branch main \
@@ -401,29 +355,14 @@ Then run the staging script to assemble them into a single dependency root:
 
 ```bash
 ./scripts/stage_release_deps.sh \
-  --out /opt/visiong-stage \
-  --luckfox-sdk _deps/luckfox-pico \
-  --rknn-toolkit2 _deps/rknn-toolkit2 \
-  --librga _deps/librga
-```
-
-After that, `/opt/visiong-stage` can be used as the `--deps-root` for `build.sh`.
-
-If you do not want to write into `/opt`, you can use a project-local path instead:
-
-```bash
-./scripts/stage_release_deps.sh \
   --out "$PWD/_stage" \
   --luckfox-sdk _deps/luckfox-pico \
   --rknn-toolkit2 _deps/rknn-toolkit2 \
   --librga _deps/librga
 ```
 
-Then build with:
-
-```bash
-./build.sh --deps-root "$PWD/_stage"
-```
+To build the libraries alone, run `./build.sh --deps-root "$PWD/_stage" --no-package`.
+The SDK packages also require a matching `visiong_hw.ko`. The complete example below builds both.
 
 ## How to Choose Component Toggles
 
@@ -432,7 +371,8 @@ or pass explicit arguments into `build.sh`:
 
 ```bash
 ./build.sh \
-  --deps-root /opt/visiong-stage \
+  --deps-root "$PWD/_stage" \
+  --no-package \
   --cmake-arg -DVISIONG_ENABLE_IVE=OFF \
   --cmake-arg -DVISIONG_ENABLE_NPU=ON \
   --cmake-arg -DVISIONG_ENABLE_GUI=OFF
@@ -451,6 +391,7 @@ Below is a full example from dependency preparation to package generation:
 ```bash
 sudo apt-get update
 sudo apt-get install -y \
+  bc bison flex gcc libssl-dev python3 \
   cmake \
   ninja-build \
   unzip \
@@ -479,8 +420,14 @@ git clone --depth=1 --branch main \
   --cmake-arg -DVISIONG_ENABLE_NPU=ON \
   --cmake-arg -DVISIONG_ENABLE_GUI=ON
 
+VISIONG_SDK_ROOT="$PWD/_deps/luckfox-pico" VISIONG_DEPS_ROOT="$PWD/_stage" \
+  ./scripts/build_visiong_hw_module.sh
+strip_tool=$(sed -n 's/^CMAKE_STRIP:FILEPATH=//p' build/CMakeCache.txt)
+"$strip_tool" --strip-debug drivers/visiong_hw/visiong_hw.ko
+cp drivers/visiong_hw/visiong_hw.ko build/
 mkdir -p dist
 ./scripts/create_release_archives.sh build dist visiong_cpp.zip visiong_python.zip
+python3 scripts/check_release_archives.py dist/visiong_cpp.zip dist/visiong_python.zip
 ```
 
 ## Build Outputs
@@ -491,8 +438,8 @@ A successful build usually produces:
 - `build/visiong.py`
 - `build/libvisiong.so`
 - `build/libvisiong.a`
-- `visiong_cpp.zip`
-- `visiong_python.zip`
+- `dist/visiong_cpp.zip`
+- `dist/visiong_python.zip`
 
 Among them:
 
@@ -525,7 +472,7 @@ you should provide matching external SDK headers yourself from the corresponding
 
 ## Acknowledgements
 
-I want to sincerely thank all authors, maintainers, and projects that have helped VisionG.
+Thanks to the authors, maintainers and projects that support VisionG.
 
 - Rockchip for providing the RV1103 / RV1106 platform, media stack, and NPU ecosystem
 - LuckfoxTECH for publicly releasing the Luckfox SDK, board support materials, and examples

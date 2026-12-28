@@ -8,7 +8,6 @@ size_t mov_write_dref(const struct mov_t* mov)
 	mov_buffer_w32(&mov->io, 1); /* entry count */
 
 	mov_buffer_w32(&mov->io, 12); /* size */
-	//FIXME add the alis and rsrc atom
 	mov_buffer_write(&mov->io, "url ", 4);
 	mov_buffer_w32(&mov->io, 1); /* version & flags */
 

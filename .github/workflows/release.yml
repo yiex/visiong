@@ -93,6 +93,9 @@ jobs:
         run: |
           python3 ./scripts/check_asr_wrapper_guard.py
 
+      - name: Validate capture, image, inference and touch paths
+        run: bash scripts/check_hw_host.sh
+
       - name: Validate YOLO26 post-processing
         run: |
           g++ -std=c++17 -O3 -fno-fast-math -Isrc \
@@ -186,13 +189,20 @@ jobs:
 
       - name: Write release notes
         run: |
-          cat > "${GITHUB_WORKSPACE}/dist/release-notes-${RELEASE_LABEL}.md" <<EOF
-          # VisionG ${RELEASE_LABEL}
+          cat > "${GITHUB_WORKSPACE}/dist/release-notes-${RELEASE_LABEL}.md" <<'EOF'
+          # VisionG ${{ env.RELEASE_LABEL }}
 
           ## Changes
-          - Complete IVE image-processing controls, color layouts and background models.
-          - Improve sparse optical-flow validation and NEON processing performance.
-          - Fix stride, boundary and cache handling; add validation scripts and usage notes.
+          - Preserve the full sensor field of view by default and support optional GC2093 window modes.
+          - Reuse frame buffers across capture, IVE, inference and asynchronous USB preview.
+          - Add YOLO11 pose and segmentation, touch controls, host media input and per-board NPU tests.
+          - Keep UDP preview available for existing applications.
+
+          ## Migration
+          - Rebuild C++ applications with the matching headers and libraries.
+          - Replace both Python module files together. The touch API replaces the previous GUI.
+          - Sensor windowing, USB input and clock tests depend on board firmware support.
+          - See the [migration guide](https://github.com/${{ github.repository }}/blob/${{ steps.release-source.outputs.sha }}/docs/CHANGES_1_3_1.md).
 
           ## Assets
           - \`visiong_cpp.zip\`

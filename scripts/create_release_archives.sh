@@ -39,8 +39,13 @@ copy_common_docs() {
             cp -a "${ROOT_DIR}/${item}" "${dst}/"
         fi
     done
-    mkdir -p "${dst}/docs"
-    for item in "${ROOT_DIR}"/docs/IVE*.md; do
+    mkdir -p "${dst}/docs" "${dst}/examples"
+    cp -f "${ROOT_DIR}/examples/usb_preview.py" "${dst}/examples/"
+    cp -f "${ROOT_DIR}/examples/isp_preview.py" "${dst}/examples/"
+    cp -f "${ROOT_DIR}"/docs/{CHANGES_1_3_1,HW_ACCEL_RV1106,GUI_TOUCH,YOLO11_RV1106,NPU_CLOCK,MEDIA_INPUT}.md "${dst}/docs/"
+    mkdir -p "${dst}/docs/images"
+    cp -f "${ROOT_DIR}"/docs/images/touch-*.png "${dst}/docs/images/"
+    for item in "${ROOT_DIR}"/docs/IVE*.md "${ROOT_DIR}"/docs/USB.md; do
         [[ -f "${item}" ]] && cp -f "${item}" "${dst}/docs/"
     done
 }
@@ -129,7 +134,7 @@ else
     rm -rf "${CPP_STAGE}/include/visiong/npu"
 fi
 if [[ "${VISIONG_ENABLE_GUI}" != "ON" ]]; then
-    rm -f "${CPP_STAGE}/include/visiong/modules/GUIManager.h"
+    rm -f "${CPP_STAGE}/include/visiong/modules/TouchGUI.h"
 fi
 
 [[ -f "${BUILD_DIR}/libvisiong.so" ]] && cp -f "${BUILD_DIR}/libvisiong.so" "${CPP_STAGE}/lib/"
@@ -153,10 +158,34 @@ for item in audit_ive_coverage.py capture_ive_gradients.py capture_ive_hsv.py \
     capture_ive_yuv.py check_ive_csc.py check_ive_csc_422_chunks.py \
     check_ive_edges_logic.py check_ive_extended.py check_ive_gmm.py \
     check_ive_hsv_reference.py check_ive_modes.py ive_hsv_reference.py \
-    patch_ive_lk_runtime.py run_with_ive_runtime.py; do
+    check_gui.py check_gui_widgets.py check_gui_vision.py check_gui_controls.py check_gui_camera.py check_gui_fb.py check_yolo11.py export_yolo11_rv1106.py \
+    bench_examples.py check_ncc_many.py check_overlays.py check_npu_clock.py check_tracker_models.py bench_gc2093_linear.py \
+    bench_camera_isp.py bench_frame_access.py bench_ive_color.py bench_usb_preview.py \
+    bench_usb_detection.py check_camera_ae.py check_camera_range.py check_camera_ive.py check_ive_threads.py \
+    check_camera_mpp.py check_camera_queue.py check_camera_sync.py check_dma_upload.py \
+    check_isp_pair.py check_isp_roi.py check_sensor_modes.py check_gc2093_hdr.py check_frame_views.py check_blob_masks.py \
+    check_ive_chain.py check_ive_color.py check_mpp_path.py check_preview_queue.py \
+    check_rga_chain.py check_npu_pipeline.py check_npu_preprocess.py check_tensor_io.py check_tensor_image.py \
+    check_rknn_repeat.py patch_ive_lk_runtime.py run_with_ive_runtime.py; do
     cp -f "${ROOT_DIR}/scripts/${item}" "${PY_STAGE}/scripts/"
 done
-cp -f "${ROOT_DIR}/examples/ive_lk_tracker.py" "${PY_STAGE}/examples/"
+if [[ "${VISIONG_ENABLE_GUI}" == "ON" ]]; then
+    cp -f "${ROOT_DIR}"/examples/{gui_simple,gui_input,gui_widgets,gui_vision}.py "${PY_STAGE}/examples/"
+    if [[ "${VISIONG_ENABLE_NPU}" == "ON" ]]; then
+        cp -f "${ROOT_DIR}"/examples/{gui_inference,gui_npu,media_touch}.py "${PY_STAGE}/examples/"
+    fi
+fi
+if [[ "${VISIONG_ENABLE_NPU}" == "ON" ]]; then
+    cp -f "${ROOT_DIR}"/examples/{yolo11_pose,yolo11_seg,npu_clock,media_pose}.py "${PY_STAGE}/examples/"
+fi
+cp -f "${ROOT_DIR}/examples/hdr_flip.py" "${PY_STAGE}/examples/"
+if [[ "${VISIONG_ENABLE_IVE}" == "ON" ]]; then
+    cp -f "${ROOT_DIR}/examples/ive_lk_tracker.py" "${PY_STAGE}/examples/"
+fi
+if [[ "${VISIONG_ENABLE_IVE}" == "ON" && "${VISIONG_ENABLE_NPU}" == "ON" ]]; then
+    cp -f "${ROOT_DIR}/examples/usb_inference_pipeline.py" "${PY_STAGE}/examples/"
+    cp -f "${ROOT_DIR}/examples/isp_ive_npu.cpp" "${CPP_STAGE}/examples/"
+fi
 cp -f "${VISIONG_HW_KO}" "${PY_STAGE}/visiong_hw.ko"
 cp -f "${VISIONG_HW_KO}" "${CPP_STAGE}/drivers/visiong_hw/visiong_hw.ko"
 write_component_manifest "${PY_STAGE}" "${VISIONG_ENABLE_IVE}" "${VISIONG_ENABLE_NPU}" "${VISIONG_ENABLE_GUI}"

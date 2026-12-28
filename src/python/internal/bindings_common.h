@@ -26,11 +26,6 @@
 #include "visiong/common/pixel_format.h"
 #include "common/internal/string_utils.h"
 
-#if VISIONG_WITH_GUI
-#include "visiong/modules/GUIManager.h"
-#include "nuklear.h"
-#endif
-
 #if VISIONG_WITH_IVE
 #include "visiong/modules/IVE.h"
 #endif
@@ -49,7 +44,10 @@ using namespace pybind11::literals;
 
 inline constexpr PIXEL_FORMAT_E kGray8 = visiong::kGray8Format;
 
-std::string get_image_buffer_compact_bytes(const ImageBuffer& img);
+py::object image_storage_owner(const ImageBuffer& img);
+py::array image_luma_view(const ImageBuffer& img);
+py::array image_rgb565_view(const ImageBuffer& img);
+py::tuple image_yuv_planes(const ImageBuffer& img);
 py::bytes get_image_buffer_bytes(const ImageBuffer& img);
 py::array make_image_buffer_numpy_view(ImageBuffer& img);
 
@@ -73,6 +71,7 @@ void bind_hw(py::module_& m);
 void bind_ive(py::module_& m);
 #endif
 void bind_io_devices(py::module_& m);
+void bind_usb(py::module_& m);
 void bind_pinmux(py::module_& m);
 #if VISIONG_WITH_NPU
 void bind_npu(py::module_& m);

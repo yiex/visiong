@@ -20,10 +20,6 @@
 
 namespace {
 
-int align_up_to(int value, int base) {
-    return (value + base - 1) & (~(base - 1));
-}
-
 bool is_yuv420_format(PIXEL_FORMAT_E format) {
     return format == RK_FMT_YUV420SP || format == RK_FMT_YUV420SP_VU;
 }
@@ -52,8 +48,8 @@ PIXEL_FORMAT_E normalize_input_format(MppCodec codec, PIXEL_FORMAT_E format) {
 
 MppConfig build_config(int width, int height, PIXEL_FORMAT_E format, MppCodec codec, int quality, int fps, MppRcMode rc_mode) {
     MppConfig config;
-    config.width = align_up_to(width, 16);
-    config.height = align_up_to(height, 2);
+    config.width = width;
+    config.height = height;
     config.format = format;
     config.codec = static_cast<int>(codec);
     config.quality = visiong::mpp::clamp_quality(quality);
@@ -179,6 +175,19 @@ bool MppEncoderManager::encodeToVideoOnChannel(int channel_id,
                                          MppEncodedPacket& out_packet,
                                          int fps,
                                          MppRcMode rc_mode) {
+    return encodeImageImpl(channel_id, img, codec, quality, out_packet, fps, rc_mode, nullptr);
+}
+
+bool MppEncoderManager::encodeJpegTo(int channel_id, const ImageBuffer& img, int quality,
+                                      const MppJpegSink& sink) {
+    if (!sink) return false;
+    MppEncodedPacket ignored;
+    return encodeImageImpl(channel_id, img, MppCodec::JPEG, quality, ignored, 0, MppRcMode::CBR, &sink);
+}
+
+bool MppEncoderManager::encodeImageImpl(int channel_id, const ImageBuffer& img, MppCodec codec,
+                                       int quality, MppEncodedPacket& out_packet, int fps,
+                                       MppRcMode rc_mode, const MppJpegSink* sink) {
     out_packet = MppEncodedPacket();
 
     if (!visiong_init_sys_if_needed()) {
@@ -197,17 +206,9 @@ bool MppEncoderManager::encodeToVideoOnChannel(int channel_id,
     ImageBuffer temp_buf_owner;
     const ImageBuffer* input_buf = &img;
 
-    if (img.format == visiong::kGray8Format) {
-        temp_buf_owner = img.to_format(RK_FMT_YUV420SP);
-        if (!temp_buf_owner.is_valid()) {
-            return false;
-        }
-        input_buf = &temp_buf_owner;
-    }
-
     MppConfig config = build_config(input_buf->width, input_buf->height, input_buf->format, codec, quality, fps, rc_mode);
     config.format = normalize_input_format(codec, config.format);
-    if (input_buf->format != config.format) {
+    if (input_buf->format != config.format && img.format != visiong::kGray8Format) {
         temp_buf_owner = input_buf->to_format(config.format);
         if (!temp_buf_owner.is_valid()) {
             return false;
@@ -232,11 +233,8 @@ bool MppEncoderManager::encodeToVideoOnChannel(int channel_id,
         }
     }
 
-    if (!channel.mpp_backend->encodeImage(*input_buf, out_packet)) {
-        return false;
-    }
-
-    return !out_packet.data.empty();
+    return channel.mpp_backend->encodeImage(*input_buf, out_packet, sink) &&
+           (sink || !out_packet.data.empty());
 }
 
 bool MppEncoderManager::encodeFrameInfoOnChannel(int channel_id,

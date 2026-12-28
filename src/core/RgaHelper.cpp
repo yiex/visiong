@@ -3,6 +3,8 @@
 #include "visiong/core/BufferStateMachine.h"
 #include "visiong/core/RgaHelper.h"
 #include "core/internal/rga_utils.h"
+#include "core/internal/pixel_layout.h"
+#include <climits>
 #include "visiong/common/pixel_format.h"
 #include "common/internal/dma_alloc.h"
 #include "im2d.hpp"
@@ -218,7 +220,7 @@ RgaDmaBuffer::RgaDmaBuffer(int width, int height, int format, int wstride, int h
         m_size = size;
     } else {
         const int bpp = get_bpp_for_format(format);
-        m_size = static_cast<size_t>(m_wstride) * m_hstride * bpp / 8;
+        m_size = visiong::PixelLayout(m_wstride, m_hstride, bpp, m_wstride, m_hstride, INT_MAX).compact_bytes;
     }
 
     if (dma_buf_alloc(RV1106_CMA_HEAP_PATH, m_size, &m_fd, &m_vir_addr) < 0) {
@@ -479,7 +481,8 @@ void rga_letterbox_op(const RgaDmaBuffer& src_dma,
                       const RgaDmaBuffer& dst_dma,
                       std::tuple<uint8_t, uint8_t, uint8_t> color,
                       bool sync_src_cpu_to_device,
-                      bool sync_dst_device_to_cpu) {
+                      bool sync_dst_device_to_cpu,
+                      bool full_yuv) {
     (void)sync_src_cpu_to_device;
     (void)sync_dst_device_to_cpu;
     visiong::bufstate::prepare_device_read(src_dma, visiong::bufstate::BufferOwner::RGA);
@@ -505,12 +508,13 @@ void rga_letterbox_op(const RgaDmaBuffer& src_dma,
     uint32_t b = std::get<2>(color);
     // RGA fill color layout is BGRA. / RGA fill color layout 为 BGRA.
     uint32_t fill_color = (0xFF << 24) | (b << 16) | (g << 8) | r;
-    if (imfill(dst_buf, full_rect, fill_color) != IM_STATUS_SUCCESS) {
+    if ((new_w != target_width || new_h != target_height) &&
+        imfill(dst_buf, full_rect, fill_color) != IM_STATUS_SUCCESS) {
         throw std::runtime_error("RGA letterbox step (imfill) failed");
     }
     im_rect src_rect = {0, 0, src_width, src_height};
     im_rect dst_paste_rect = {pad_x, pad_y, new_w, new_h};
-    if (improcess(src_buf, dst_buf, {}, src_rect, dst_paste_rect, {}, IM_SYNC) != IM_STATUS_SUCCESS) {
+    if (improcess(src_buf, rga_rgb_target(dst_buf, full_yuv), {}, src_rect, dst_paste_rect, {}, IM_SYNC) != IM_STATUS_SUCCESS) {
         throw std::runtime_error("RGA letterbox step (improcess) failed");
     }
 
@@ -695,6 +699,99 @@ void rga_letterbox_yuv_op(const rga_buffer_t& src_buf, const RgaDmaBuffer& dst_d
     }
 }
 #endif
+// Borrow already-imported DMA storage for chained operations. Camera and
+// external fds stay owned by the calling image throughout the synchronous job.
+std::shared_ptr<RgaDmaBuffer> ImageBuffer::rga_input(std::shared_ptr<RgaDmaBuffer>* cache) const {
+    if (!is_valid()) throw std::invalid_argument("RGA requires a valid input image");
+    if (cache && m_dma_fd >= 0) cache->reset();
+    if (m_dma_buf_sptr) return m_dma_buf_sptr;
+    const int bpp = get_bpp_for_format(format);
+    const visiong::PixelLayout in(width, height, bpp, w_stride, h_stride, get_size());
+    if (m_dma_fd >= 0) {
+        return std::make_shared<RgaDmaBuffer>(m_dma_fd, const_cast<void*>(get_data()), get_size(),
+                                              width, height, format, w_stride, h_stride);
+    }
+    std::shared_ptr<RgaDmaBuffer> dma;
+    if (cache && cache->use_count() == 1 && (*cache)->get_width() == width &&
+        (*cache)->get_height() == height && (*cache)->get_mpi_format() == static_cast<int>(format)) {
+        dma = *cache;
+    } else {
+        if (cache) cache->reset();
+        dma = std::make_shared<RgaDmaBuffer>(width, height, format);
+        if (cache) *cache = dma;
+    }
+    const visiong::PixelLayout out(width, height, bpp, dma->get_wstride(), dma->get_hstride(), dma->get_size());
+    visiong::bufstate::prepare_cpu_read(*this);
+    visiong::bufstate::prepare_cpu_write(*dma, visiong::bufstate::AccessIntent::Overwrite);
+    visiong::copy_pixels(dma->get_vir_addr(), out, get_data(), in);
+    visiong::bufstate::mark_cpu_write(*dma);
+    return dma;
+}
+
+ImageBuffer ImageBuffer::transform_impl(int w, int h, PIXEL_FORMAT_E fmt,
+                                       std::tuple<int, int, int, int> roi, int flags) const {
+    if (!is_valid()) throw std::invalid_argument("transform: invalid input");
+    if (fmt == RK_FMT_BUTT) fmt = format;
+    if (roi == std::make_tuple(0, 0, 0, 0)) roi = {0, 0, width, height};
+    const auto [x, y, rw, rh] = roi;
+    if (x < 0 || y < 0 || rw <= 0 || rh <= 0 || rw > width - x || rh > height - y)
+        throw std::invalid_argument("transform: region outside source image");
+    if (visiong::is_yuv420sp_format(format) && ((x | y | rw | rh) & 1))
+        throw std::invalid_argument("transform: NV12/NV21 crop must preserve chroma alignment");
+    if (w < 1 || h < 1 || w > INT_MAX - 15)
+        throw std::invalid_argument("transform: invalid output dimensions");
+    (void)convert_mpi_to_rga_format(format);
+    (void)convert_mpi_to_rga_format(fmt);
+    (void)visiong::PixelLayout(w, h, get_bpp_for_format(fmt), align_up(w, 16), h, INT_MAX);
+    // The RV1106 RGA2 driver accepts Y400->color but does not synthesize
+    // neutral chroma. Its output can contain green/magenta even for a ramp.
+    // Keep the spatial work in hardware, then expand gray at the smaller size.
+    if (visiong::is_gray8_format(format) && format != fmt) {
+        if (flags == 0 && !x && !y && rw == width && rh == height && w == width && h == height)
+            return to_format(fmt);
+        return transform_impl(w, h, format, roi, flags).to_format(fmt);
+    }
+    auto src = rga_input();
+    auto dst = std::make_shared<RgaDmaBuffer>(w, h, fmt);
+    visiong::bufstate::prepare_device_read(*src, visiong::bufstate::BufferOwner::RGA);
+    visiong::bufstate::prepare_device_write(*dst, visiong::bufstate::BufferOwner::RGA,
+                                            visiong::bufstate::AccessIntent::Overwrite);
+    im_rect from{x, y, rw, rh}, to{0, 0, w, h};
+    const bool full_rgb = full_range_yuv() && !visiong::is_yuv420sp_format(fmt) && !visiong::is_gray8_format(fmt);
+    const auto output = rga_rgb_target(dst->get_buffer(), full_rgb);
+    const auto status = improcess(src->get_buffer(), output, {}, from, to, {}, IM_SYNC | flags);
+    if (status != IM_STATUS_SUCCESS) throw std::runtime_error(rga_error("RGA transform", status));
+    ImageBuffer result(w, h, fmt, std::move(dst));
+    if (visiong::is_yuv420sp_format(fmt)) result.m_full_range = m_full_range;
+    visiong::bufstate::mark_device_write(result, visiong::bufstate::BufferOwner::RGA);
+    return result;
+}
+
+ImageBuffer ImageBuffer::transform(int w, int h, PIXEL_FORMAT_E fmt,
+                                  std::tuple<int, int, int, int> roi, int rotation, bool fast) const {
+    int flags = 0;
+    switch (rotation) {
+        case 0: break;
+        case 90: flags = IM_HAL_TRANSFORM_ROT_90; break;
+        case 180: flags = IM_HAL_TRANSFORM_ROT_180; break;
+        case 270: flags = IM_HAL_TRANSFORM_ROT_270; break;
+        default: throw std::invalid_argument("transform: rotation must be 0, 90, 180 or 270");
+    }
+    const bool transpose = rotation == 90 || rotation == 270;
+    const bool full = roi == std::make_tuple(0, 0, 0, 0);
+    const bool scaled = (full ? width : std::get<2>(roi)) != (transpose ? h : w) ||
+                        (full ? height : std::get<3>(roi)) != (transpose ? w : h);
+    // On RGA2 a combined resize+CSC samples chroma differently at sharp
+    // edges. Match crop().resize().to_format() unless explicitly opted in.
+    if (!fast && scaled && visiong::is_yuv420sp_format(format) && fmt != RK_FMT_BUTT &&
+        !visiong::is_yuv420sp_format(fmt) && !visiong::is_gray8_format(fmt)) {
+        if ((w | h) & 1)
+            throw std::invalid_argument("YUV quality mode needs even output dimensions");
+        return transform_impl(w, h, format, roi, flags).to_format(fmt);
+    }
+    return transform_impl(w, h, fmt, roi, flags);
+}
+
 ImageBuffer ImageBuffer::to_format(PIXEL_FORMAT_E new_format) const {
     if (!is_valid()) throw std::runtime_error("to_format: invalid source image");
     if (this->format == new_format) return this->copy();
@@ -703,6 +800,7 @@ ImageBuffer ImageBuffer::to_format(PIXEL_FORMAT_E new_format) const {
     // so callers can rely on a single hardware conversion pipeline.
 
     if (this->format == visiong::kGray8Format) {
+        (void)visiong::PixelLayout(width, height, get_bpp_for_format(new_format), width, height, INT_MAX);
         std::vector<unsigned char> converted_data;
         switch(new_format) {
             case RK_FMT_BGR888: gray_to_bgr888_sw(*this, converted_data); break;
@@ -722,41 +820,7 @@ ImageBuffer ImageBuffer::to_format(PIXEL_FORMAT_E new_format) const {
         return ImageBuffer(this->width, this->height, new_format, std::move(converted_data));
     }
 
-    // Zero-copy path: wrap existing DMA source and convert directly into DMA dst. / 零拷贝路径: wrap 现有 DMA 源 与 convert 直接 into DMA dst.
-    if (this->is_zero_copy() && this->get_dma_fd() >= 0) {
-        RgaDmaBuffer src_wrapper(this->get_dma_fd(), const_cast<void*>(this->get_data()), this->get_size(),
-                                this->width, this->height, static_cast<int>(this->format), this->w_stride, this->h_stride);
-        visiong::bufstate::prepare_device_read(src_wrapper, visiong::bufstate::BufferOwner::RGA);
-        auto dst_sptr = std::make_shared<RgaDmaBuffer>(this->width, this->height, static_cast<int>(new_format));
-        visiong::bufstate::prepare_device_write(*dst_sptr,
-                                                visiong::bufstate::BufferOwner::RGA,
-                                                visiong::bufstate::AccessIntent::Overwrite);
-        if (imcvtcolor(src_wrapper.get_buffer(), dst_sptr->get_buffer(), convert_mpi_to_rga_format(this->format), convert_mpi_to_rga_format(new_format)) != IM_STATUS_SUCCESS) {
-            throw std::runtime_error("RGA imcvtcolor failed");
-        }
-        ImageBuffer out(this->width, this->height, new_format, std::move(dst_sptr));
-        visiong::bufstate::mark_device_write(out, visiong::bufstate::BufferOwner::RGA);
-        return out;
-    }
-
-    RgaDmaBuffer src_dma(this->width, this->height, static_cast<int>(this->format));
-    int bpp = get_bpp_for_format(this->format);
-    copy_data_with_stride(src_dma.get_vir_addr(), src_dma.get_wstride() * bpp / 8, this->get_data(), this->w_stride * bpp / 8, this->height, this->width * bpp / 8);
-    visiong::bufstate::mark_cpu_write(src_dma);
-    visiong::bufstate::prepare_device_read(src_dma, visiong::bufstate::BufferOwner::RGA);
-
-    RgaDmaBuffer dst_dma(this->width, this->height, new_format);
-    visiong::bufstate::prepare_device_write(dst_dma,
-                                            visiong::bufstate::BufferOwner::RGA,
-                                            visiong::bufstate::AccessIntent::Overwrite);
-    if (imcvtcolor(src_dma.get_buffer(), dst_dma.get_buffer(), convert_mpi_to_rga_format(this->format), convert_mpi_to_rga_format(new_format)) != IM_STATUS_SUCCESS) {
-        throw std::runtime_error("RGA imcvtcolor failed");
-    }
-    visiong::bufstate::mark_device_write(dst_dma, visiong::bufstate::BufferOwner::RGA);
-
-    ImageBuffer dst_img;
-    dst_img.copy_from_dma(dst_dma);
-    return dst_img;
+    return transform(width, height, new_format);
 }
 
 ImageBuffer ImageBuffer::to_grayscale() const {
@@ -765,6 +829,8 @@ ImageBuffer ImageBuffer::to_grayscale() const {
 
 ImageBuffer ImageBuffer::resize(int new_width, int new_height) const {
     if (!is_valid()) throw std::runtime_error("resize: invalid source image");
+    if (new_width < 1 || new_height < 1 || int64_t(new_width) * new_height > INT_MAX / 3)
+        throw std::invalid_argument("resize: invalid output dimensions");
 
     if (new_width < 41 || new_height < 41 || this->width % 2 != 0 || this->height % 2 != 0 || new_width % 2 != 0 || new_height % 2 != 0) {
         const ImageBuffer& bgr_src = this->get_bgr_version();
@@ -780,41 +846,7 @@ ImageBuffer ImageBuffer::resize(int new_width, int new_height) const {
         return ImageBuffer(new_width, new_height, RK_FMT_BGR888, std::move(dst_data));
     }
 
-    // Zero-copy path for resize. / 零拷贝路径 用于 缩放.
-    if (this->is_zero_copy() && this->get_dma_fd() >= 0) {
-        RgaDmaBuffer src_wrapper(this->get_dma_fd(), const_cast<void*>(this->get_data()), this->get_size(),
-                                this->width, this->height, static_cast<int>(this->format), this->w_stride, this->h_stride);
-        visiong::bufstate::prepare_device_read(src_wrapper, visiong::bufstate::BufferOwner::RGA);
-        auto dst_sptr = std::make_shared<RgaDmaBuffer>(new_width, new_height, static_cast<int>(this->format));
-        visiong::bufstate::prepare_device_write(*dst_sptr,
-                                                visiong::bufstate::BufferOwner::RGA,
-                                                visiong::bufstate::AccessIntent::Overwrite);
-        if (imresize(src_wrapper.get_buffer(), dst_sptr->get_buffer()) != IM_STATUS_SUCCESS) {
-            throw std::runtime_error("RGA imresize failed");
-        }
-        ImageBuffer out(new_width, new_height, this->format, std::move(dst_sptr));
-        visiong::bufstate::mark_device_write(out, visiong::bufstate::BufferOwner::RGA);
-        return out;
-    }
-
-    RgaDmaBuffer src_dma(this->width, this->height, static_cast<int>(this->format));
-    int bpp = get_bpp_for_format(this->format);
-    copy_data_with_stride(src_dma.get_vir_addr(), src_dma.get_wstride() * bpp / 8, this->get_data(), this->w_stride * bpp / 8, this->height, this->width * bpp / 8);
-    visiong::bufstate::mark_cpu_write(src_dma);
-    visiong::bufstate::prepare_device_read(src_dma, visiong::bufstate::BufferOwner::RGA);
-
-    RgaDmaBuffer dst_dma(new_width, new_height, this->format);
-    visiong::bufstate::prepare_device_write(dst_dma,
-                                            visiong::bufstate::BufferOwner::RGA,
-                                            visiong::bufstate::AccessIntent::Overwrite);
-    if (imresize(src_dma.get_buffer(), dst_dma.get_buffer()) != IM_STATUS_SUCCESS) {
-        throw std::runtime_error("RGA imresize failed");
-    }
-    visiong::bufstate::mark_device_write(dst_dma, visiong::bufstate::BufferOwner::RGA);
-
-    ImageBuffer dst_img;
-    dst_img.copy_from_dma(dst_dma);
-    return dst_img;
+    return transform(new_width, new_height, format);
 }
 
 ImageBuffer ImageBuffer::crop(const std::tuple<int, int, int, int>& rect_tuple) const {
@@ -827,7 +859,7 @@ ImageBuffer ImageBuffer::crop(const std::tuple<int, int, int, int>& rect_tuple) 
     int w = std::get<2>(rect_tuple);
     int h = std::get<3>(rect_tuple);
 
-    // Zero-copy path for letterbox. / 零拷贝路径 用于 letterbox.
+    // Preserve the original crop API's even-coordinate rounding.
     int adj_x = x & ~1;
     int adj_y = y & ~1;
     int adj_w = w & ~1;
@@ -836,53 +868,14 @@ ImageBuffer ImageBuffer::crop(const std::tuple<int, int, int, int>& rect_tuple) 
     if (adj_w <= 0 || adj_h <= 0) {
         throw std::runtime_error("crop: Crop dimensions must be positive after alignment to even numbers.");
     }
-    if ((adj_x + adj_w) > this->width || (adj_y + adj_h) > this->height) {
+    if (adj_x < 0 || adj_y < 0 || adj_w > width - adj_x || adj_h > height - adj_y) {
         std::string err_msg = "crop: Adjusted crop rectangle [" + std::to_string(adj_x) + ", " +
                               std::to_string(adj_y) + ", " + std::to_string(adj_w) + ", " + std::to_string(adj_h) +
                               "] is out of source image bounds (" + std::to_string(this->width) + "x" + std::to_string(this->height) + ").";
         throw std::runtime_error(err_msg);
     }
 
-    im_rect crop_rect = {adj_x, adj_y, adj_w, adj_h};
-
-    // Zero-copy path for crop. / 零拷贝路径 用于 裁切.
-    if (this->is_zero_copy() && this->get_dma_fd() >= 0) {
-        RgaDmaBuffer src_wrapper(this->get_dma_fd(), const_cast<void*>(this->get_data()), this->get_size(),
-                                this->width, this->height, static_cast<int>(this->format), this->w_stride, this->h_stride);
-        visiong::bufstate::prepare_device_read(src_wrapper, visiong::bufstate::BufferOwner::RGA);
-        auto dst_sptr = std::make_shared<RgaDmaBuffer>(adj_w, adj_h, static_cast<int>(this->format));
-        visiong::bufstate::prepare_device_write(*dst_sptr,
-                                                visiong::bufstate::BufferOwner::RGA,
-                                                visiong::bufstate::AccessIntent::Overwrite);
-        if (imcrop(src_wrapper.get_buffer(), dst_sptr->get_buffer(), crop_rect) != IM_STATUS_SUCCESS) {
-            throw std::runtime_error("RGA imcrop failed.");
-        }
-        ImageBuffer out(adj_w, adj_h, this->format, std::move(dst_sptr));
-        visiong::bufstate::mark_device_write(out, visiong::bufstate::BufferOwner::RGA);
-        return out;
-    }
-
-    // CPU fallback: upload to temporary DMA, crop via RGA, then copy back. / CPU 回退: upload 以 临时 DMA, 裁切 via RGA, 然后 复制 back.
-    RgaDmaBuffer src_dma(this->width, this->height, static_cast<int>(this->format));
-    int bpp = get_bpp_for_format(this->format);
-    copy_data_with_stride(src_dma.get_vir_addr(), src_dma.get_wstride() * bpp / 8,
-                          this->get_data(), this->w_stride * bpp / 8,
-                          this->height, this->width * bpp / 8);
-    visiong::bufstate::mark_cpu_write(src_dma);
-    visiong::bufstate::prepare_device_read(src_dma, visiong::bufstate::BufferOwner::RGA);
-
-    RgaDmaBuffer dst_dma(adj_w, adj_h, this->format);
-    visiong::bufstate::prepare_device_write(dst_dma,
-                                            visiong::bufstate::BufferOwner::RGA,
-                                            visiong::bufstate::AccessIntent::Overwrite);
-    if (imcrop(src_dma.get_buffer(), dst_dma.get_buffer(), crop_rect) != IM_STATUS_SUCCESS) {
-        throw std::runtime_error("RGA imcrop failed.");
-    }
-    visiong::bufstate::mark_device_write(dst_dma, visiong::bufstate::BufferOwner::RGA);
-
-    ImageBuffer dst_img;
-    dst_img.copy_from_dma(dst_dma);
-    return dst_img;
+    return transform(adj_w, adj_h, format, {adj_x, adj_y, adj_w, adj_h});
 }
 
 ImageBuffer ImageBuffer::alpha_composite(const ImageBuffer& overlay, int x, int y) const {
@@ -907,28 +900,7 @@ ImageBuffer ImageBuffer::alpha_composite(const ImageBuffer& overlay, int x, int 
     const int w = overlay.width;
     const int h = overlay.height;
 
-    std::unique_ptr<RgaDmaBuffer> src_holder;
-    if (this->is_zero_copy() && this->get_dma_fd() >= 0) {
-        src_holder.reset(new RgaDmaBuffer(this->get_dma_fd(),
-                                          const_cast<void*>(this->get_data()),
-                                          this->get_size(),
-                                          this->width,
-                                          this->height,
-                                          static_cast<int>(this->format),
-                                          this->w_stride,
-                                          this->h_stride));
-    } else {
-        src_holder.reset(new RgaDmaBuffer(this->width, this->height, static_cast<int>(this->format)));
-        const int bpp = get_bpp_for_format(this->format);
-        visiong::bufstate::prepare_cpu_read(*this);
-        copy_data_with_stride(src_holder->get_vir_addr(),
-                              src_holder->get_wstride() * bpp / 8,
-                              this->get_data(),
-                              this->w_stride * bpp / 8,
-                              this->height,
-                              this->width * bpp / 8);
-        visiong::bufstate::mark_cpu_write(*src_holder);
-    }
+    auto src_holder = rga_input();
     visiong::bufstate::prepare_device_read(*src_holder, visiong::bufstate::BufferOwner::RGA);
 
     auto overlay_holder = std::make_unique<RgaDmaBuffer>(overlay.width, overlay.height, static_cast<int>(overlay.format));
@@ -1012,28 +984,16 @@ ImageBuffer ImageBuffer::alpha_composite(const ImageBuffer& overlay, int x, int 
 ImageBuffer ImageBuffer::letterbox(int target_width, int target_height, std::tuple<unsigned char, unsigned char, unsigned char> color) const {
     if (!is_valid()) throw std::runtime_error("letterbox: invalid source image");
 
-    // Zero-copy path for letterbox. / 零拷贝路径 用于 letterbox.
-    if (this->is_zero_copy() && this->get_dma_fd() >= 0) {
-        RgaDmaBuffer src_wrapper(this->get_dma_fd(), const_cast<void*>(this->get_data()), this->get_size(),
-                                this->width, this->height, static_cast<int>(this->format), this->w_stride, this->h_stride);
-        auto dst_sptr = std::make_shared<RgaDmaBuffer>(target_width, target_height, static_cast<int>(this->format));
-        rga_letterbox_op(src_wrapper, *dst_sptr, color);
-        ImageBuffer out(target_width, target_height, this->format, std::move(dst_sptr));
-        visiong::bufstate::mark_device_write(out, visiong::bufstate::BufferOwner::RGA);
-        return out;
-    }
-
-    RgaDmaBuffer src_dma(this->width, this->height, static_cast<int>(this->format));
-    int bpp = get_bpp_for_format(this->format);
-    copy_data_with_stride(src_dma.get_vir_addr(), src_dma.get_wstride() * bpp / 8, this->get_data(), this->w_stride * bpp / 8, this->height, this->width * bpp / 8);
-    visiong::bufstate::mark_cpu_write(src_dma);
-
-    RgaDmaBuffer dst_dma(target_width, target_height, this->format);
-    rga_letterbox_op(src_dma, dst_dma, color);
-
-    ImageBuffer dst_img;
-    dst_img.copy_from_dma(dst_dma);
-    return dst_img;
+    if (target_width < 2 || target_height < 2 || target_width > INT_MAX - 15)
+        throw std::invalid_argument("letterbox: invalid output dimensions");
+    if (int64_t(width) * target_height == int64_t(height) * target_width)
+        return transform(target_width, target_height, format);
+    auto src = rga_input();
+    auto dst = std::make_shared<RgaDmaBuffer>(target_width, target_height, format);
+    rga_letterbox_op(*src, *dst, color);
+    ImageBuffer result(target_width, target_height, format, std::move(dst));
+    result.m_full_range = m_full_range;
+    return result;
 }
 
 ImageBuffer ImageBuffer::create(int w, int h, PIXEL_FORMAT_E fmt, std::tuple<unsigned char, unsigned char, unsigned char> color_rgb) {
@@ -1048,6 +1008,17 @@ ImageBuffer ImageBuffer::create(int width, int height, PIXEL_FORMAT_E format, st
     uint32_t r = std::get<0>(color_rgba), g = std::get<1>(color_rgba), b = std::get<2>(color_rgba), a = std::get<3>(color_rgba);
     uint32_t fill_color = (a << 24) | (b << 16) | (g << 8) | r;
 
+    // RV1106 imfill treats Y8 rectangles as subsampled YUV and rejects
+    // odd dimensions. Gray storage is a single plane. Match limited BT.601.
+    if (format == visiong::kGray8Format && ((width | height) & 1)) {
+        const auto value = 16 + ((66*r + 129*g + 25*b + 128) >> 8);
+        visiong::bufstate::prepare_cpu_write(*dst_sptr, visiong::bufstate::AccessIntent::Overwrite);
+        std::memset(dst_sptr->get_vir_addr(), value, dst_sptr->get_size());
+        ImageBuffer out(width, height, format, std::move(dst_sptr));
+        visiong::bufstate::mark_cpu_write(out);
+        return out;
+    }
+
     visiong::bufstate::prepare_device_write(*dst_sptr,
                                             visiong::bufstate::BufferOwner::RGA,
                                             visiong::bufstate::AccessIntent::Overwrite);
@@ -1059,90 +1030,59 @@ ImageBuffer ImageBuffer::create(int width, int height, PIXEL_FORMAT_E format, st
     return out;
 }
 
-ImageBuffer& ImageBuffer::paste(const ImageBuffer& img_to_paste, int x, int y) {
-    if (!this->is_valid() || !img_to_paste.is_valid()) {
-        throw std::runtime_error("paste: Both source and destination images must be valid.");
-    }
-    
-    if (this->is_zero_copy()) {
-        *this = this->copy();
-    }
-    
-    ImageBuffer bgr_img_to_paste_owner;
-    const ImageBuffer* bgr_img_to_paste = &img_to_paste;
-    if (img_to_paste.format != RK_FMT_BGR888) {
-        bgr_img_to_paste_owner = img_to_paste.to_format(RK_FMT_BGR888);
-        bgr_img_to_paste = &bgr_img_to_paste_owner;
-    }
-    
-    if (this->format != RK_FMT_BGR888) {
-        *this = this->to_format(RK_FMT_BGR888);
-    }
-    
-    // Allow partial paste by clipping to destination bounds / 允许 partial paste 由 clipping 以 目标 bounds
-    int src_x = 0, src_y = 0;
-    int dst_x = x, dst_y = y;
-    int paste_w = bgr_img_to_paste->width;
-    int paste_h = bgr_img_to_paste->height;
+bool ImageBuffer::has_exclusive_rga_storage() const noexcept {
+    return m_dma_buf_sptr && m_dma_buf_sptr->owns_storage() && m_dma_buf_sptr.use_count() == 1;
+}
 
-    if (dst_x < 0) { src_x = -dst_x; paste_w -= src_x; dst_x = 0; }
-    if (dst_y < 0) { src_y = -dst_y; paste_h -= src_y; dst_y = 0; }
-    if (dst_x + paste_w > this->width) { paste_w = this->width - dst_x; }
-    if (dst_y + paste_h > this->height) { paste_h = this->height - dst_y; }
+ImageBuffer& ImageBuffer::paste(const ImageBuffer& image, int x, int y) {
+    if (!is_valid() || !image.is_valid()) throw std::invalid_argument("paste: invalid image");
+    if (x <= -image.width || y <= -image.height || x >= width || y >= height)
+        throw std::invalid_argument("paste: no overlap");
+    const int sx = std::max(0, -x), sy = std::max(0, -y);
+    const int dx = std::max(0, x), dy = std::max(0, y);
+    const int w = std::min(width - dx, image.width - sx);
+    const int h = std::min(height - dy, image.height - sy);
 
-    if (paste_w <= 0 || paste_h <= 0) {
-        throw std::runtime_error("paste: No overlap with destination image bounds.");
+    // Preserve snapshot semantics for overlapping self-paste and externally
+    // backed destinations. Convert before detaching to avoid a CPU round trip.
+    if (&image == this) return paste(image.copy(), x, y);
+    if (format != RK_FMT_BGR888) *this = to_format(RK_FMT_BGR888);
+    else if (is_zero_copy() && !has_exclusive_rga_storage()) {
+        if (get_dma_fd() >= 0) *this = transform(width, height, format);
+        else *this = copy();
     }
 
-    const bool dst_dma_backed = this->is_zero_copy() && this->get_dma_fd() >= 0;
-    const bool src_dma_backed = bgr_img_to_paste->is_zero_copy() && bgr_img_to_paste->get_dma_fd() >= 0;
-    const bool both_cpu_backed = !dst_dma_backed && !src_dma_backed;
-    constexpr int kCpuPasteMaxPixels = 320 * 320;
-    if (both_cpu_backed || paste_w * paste_h <= kCpuPasteMaxPixels) {
-        unsigned char* dst_base = static_cast<unsigned char*>(this->get_data());
-        const unsigned char* src_base = static_cast<const unsigned char*>(bgr_img_to_paste->get_data());
-        const size_t row_bytes = static_cast<size_t>(paste_w) * 3;
-        for (int row = 0; row < paste_h; ++row) {
-            unsigned char* dst_row = dst_base +
-                                     (static_cast<size_t>(dst_y + row) * this->w_stride + dst_x) * 3;
-            const unsigned char* src_row = src_base +
-                                           (static_cast<size_t>(src_y + row) * bgr_img_to_paste->w_stride + src_x) * 3;
-            std::memmove(dst_row, src_row, row_bytes);
+    const bool aligned = !visiong::is_yuv420sp_format(image.format) || !((sx | sy | w | h) & 1);
+    if (get_dma_fd() >= 0 && aligned && !visiong::is_gray8_format(image.format) &&
+        int64_t(w) * h > 320 * 320) {
+        auto src = image.rga_input();
+        auto dst = rga_input();
+        visiong::bufstate::prepare_device_read(*src, visiong::bufstate::BufferOwner::RGA);
+        visiong::bufstate::prepare_device_write(*dst, visiong::bufstate::BufferOwner::RGA,
+                                                visiong::bufstate::AccessIntent::ReadModifyWrite);
+        im_rect from{sx, sy, w, h}, to{dx, dy, w, h};
+        auto ret = improcess(src->get_buffer(), dst->get_buffer(), {}, from, to, {}, IM_SYNC);
+        if (ret == IM_STATUS_SUCCESS) {
+            visiong::bufstate::mark_device_write(*this, visiong::bufstate::BufferOwner::RGA);
+            return *this;
         }
-        return *this;
     }
 
-    // Let RgaDmaBuffer compute aligned strides for both source and destination. / Let RgaDma缓冲区 计算 对齐后的 strides 用于 both 源 与 目标.
-    int bpp = get_bpp_for_format(bgr_img_to_paste->format);
-
-    // Create source DMA buffer (small image). / Create 源 DMA 缓冲区 (小 图像).
-    RgaDmaBuffer src_dma(bgr_img_to_paste->width, bgr_img_to_paste->height, bgr_img_to_paste->format);
-    copy_data_with_stride(src_dma.get_vir_addr(), src_dma.get_wstride() * bpp / 8, bgr_img_to_paste->get_data(), bgr_img_to_paste->w_stride * bpp / 8, bgr_img_to_paste->height, bgr_img_to_paste->width * bpp / 8);
-    visiong::bufstate::mark_cpu_write(src_dma);
-    visiong::bufstate::prepare_device_read(src_dma, visiong::bufstate::BufferOwner::RGA);
-
-    // Create destination DMA buffer (background image). / Create 目标 DMA 缓冲区 (background 图像).
-    RgaDmaBuffer dst_dma(this->width, this->height, this->format);
-    copy_data_with_stride(dst_dma.get_vir_addr(), dst_dma.get_wstride() * bpp / 8, this->get_data(), this->w_stride * bpp / 8, this->height, this->width * bpp / 8);
-    visiong::bufstate::mark_cpu_write(dst_dma);
-    visiong::bufstate::prepare_device_write(dst_dma,
-                                            visiong::bufstate::BufferOwner::RGA,
-                                            visiong::bufstate::AccessIntent::ReadModifyWrite);
-    
-    im_rect src_rect = {src_x, src_y, paste_w, paste_h};
-    im_rect paste_rect = {dst_x, dst_y, paste_w, paste_h};
-    
-    IM_STATUS ret = improcess(src_dma.get_buffer(), dst_dma.get_buffer(), {}, src_rect, paste_rect, {}, IM_SYNC);
-    if (ret != IM_STATUS_SUCCESS) {
-        throw std::runtime_error("RGA improcess for paste operation failed.");
+    // For a small patch touch only the rows being changed.
+    const auto& source = image.get_bgr_version();
+    visiong::bufstate::prepare_cpu_read(source);
+    visiong::bufstate::prepare_cpu_write(*this, visiong::bufstate::AccessIntent::ReadModifyWrite);
+    auto* dest = static_cast<unsigned char*>(get_data());
+    const auto* data = static_cast<const unsigned char*>(source.get_data());
+    for (int row = 0; row < h; ++row) {
+        std::memmove(dest + (static_cast<size_t>(dy + row) * w_stride + dx) * 3,
+                     data + (static_cast<size_t>(sy + row) * source.w_stride + sx) * 3,
+                     static_cast<size_t>(w) * 3);
     }
-
-    visiong::bufstate::mark_device_write(dst_dma, visiong::bufstate::BufferOwner::RGA);
-    visiong::bufstate::prepare_cpu_read(dst_dma);
-    copy_data_with_stride(this->get_data(), this->w_stride * bpp / 8, dst_dma.get_vir_addr(), dst_dma.get_wstride() * bpp / 8, this->height, this->width * bpp / 8);
-    
+    visiong::bufstate::mark_cpu_write(*this);
     return *this;
 }
+
 void convert_bgr_to_compact_rgb(const ImageBuffer& src_bgr, std::vector<unsigned char>& dst_rgb_data) {
     visiong::bufstate::prepare_cpu_read(src_bgr);
 #if defined(__ARM_NEON)

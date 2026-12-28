@@ -51,17 +51,20 @@ PIXEL_FORMAT_E parse_pixel_format(const std::string& format_string) {
 
 PIXEL_FORMAT_E parse_camera_pixel_format(const std::string& format_string) {
     const PIXEL_FORMAT_E format = parse_pixel_format(format_string);
-    if (format == RK_FMT_RGB888 || format == RK_FMT_BGR888 || format == RK_FMT_YUV420SP ||
+    if (format == RK_FMT_RGB888 || format == RK_FMT_BGR888 || format == RK_FMT_RGB565 ||
+        is_yuv420sp_format(format) ||
         format == kGray8Format) {
         return format;
     }
     throw std::invalid_argument(
         "Unsupported camera pixel format '" + format_string +
-        "'. Supported formats: rgb, bgr, yuv, gray.");
+        "'. Supported formats: rgb, bgr, rgb565, yuv, nv21, gray.");
 }
 
 const char* pixel_format_name(PIXEL_FORMAT_E format) {
-    switch (format) {
+    // VisionG also uses pixel format codes outside the vendor enum.
+    // VisionG 扩展的像素格式编号超出了厂商枚举的范围。
+    switch (static_cast<int>(format)) {
         case RK_FMT_RGB888:
             return "RGB888";
         case RK_FMT_RGBA8888:

@@ -12,6 +12,7 @@
 
 struct ISPControllerImpl {
     rk_aiq_sys_ctx_t* aiq_ctx = nullptr;
+    int max_fps = 60;
 };
 
 namespace {
@@ -27,11 +28,14 @@ void configure_fixed_focus(rk_aiq_af_attrib_t& attr, short focus_code) {
 
 }  // namespace
 
-ISPController::ISPController(rk_aiq_sys_ctx_t* aiq_ctx) : m_impl(std::make_unique<ISPControllerImpl>()) {
+ISPController::ISPController(rk_aiq_sys_ctx_t* aiq_ctx) : ISPController(aiq_ctx, 60) {}
+
+ISPController::ISPController(rk_aiq_sys_ctx_t* aiq_ctx, int max_fps) : m_impl(std::make_unique<ISPControllerImpl>()) {
     if (!aiq_ctx) {
         throw std::runtime_error("ISPController Error: Provided AIQ context is null.");
     }
     m_impl->aiq_ctx = aiq_ctx;
+    if (max_fps >= 10 && max_fps <= 126) m_impl->max_fps = max_fps;
 }
 
 ISPController::~ISPController() = default;
@@ -146,8 +150,9 @@ void ISPController::set_white_balance_temperature(int temp) {
 }
 
 int ISPController::get_white_balance_temperature() {
-    unsigned int cct;
-    rk_aiq_uapi2_getWBCT(m_impl->aiq_ctx, &cct);
+    unsigned int cct = 0;
+    if (rk_aiq_uapi2_getWBCT(m_impl->aiq_ctx, &cct) != XCAM_RETURN_NO_ERROR)
+        throw std::runtime_error("Failed to query white balance temperature via rk_aiq API.");
     return static_cast<int>(cct);
 }
 
@@ -172,14 +177,15 @@ std::string ISPController::get_exposure_mode() {
 }
 
 void ISPController::set_exposure_time(float time_s) {
-    if (time_s <= 0) {
+    if (!std::isfinite(time_s) || time_s <= 0) {
         throw std::invalid_argument("Exposure time " + std::to_string(time_s) + " must be positive.");
     }
     if (get_exposure_mode() != "manual") {
         throw std::runtime_error("Must be in 'manual' exposure mode to set exposure time.");
     }
-    Uapi_ExpSwAttrV2_t expSwAttr;
-    rk_aiq_user_api2_ae_getExpSwAttr(m_impl->aiq_ctx, &expSwAttr);
+    Uapi_ExpSwAttrV2_t expSwAttr{};
+    if (rk_aiq_user_api2_ae_getExpSwAttr(m_impl->aiq_ctx, &expSwAttr) != XCAM_RETURN_NO_ERROR)
+        throw std::runtime_error("Failed to read AE attributes via rk_aiq API.");
     
     // V4L2 implementation does not easily expose WDR mode, assume NORMAL / V4L2 实现不容易直接暴露 WDR 模式，这里假定为 NORMAL。
     expSwAttr.stManual.LinearAE.ManualTimeEn = true;
@@ -190,8 +196,17 @@ void ISPController::set_exposure_time(float time_s) {
     }
 }
 
+CameraExposureInfo ISPController::get_exposure_info() const {
+    Uapi_ExpQueryInfo_t state{};
+    if (rk_aiq_user_api2_ae_queryExpResInfo(m_impl->aiq_ctx, &state) != XCAM_RETURN_NO_ERROR)
+        throw std::runtime_error("Failed to read linear exposure statistics via rk_aiq API.");
+    const auto& exp = state.LinAeInfo.LinearExp;
+    return {exp.integration_time, exp.analog_gain, exp.digital_gain, exp.isp_dgain,
+            state.LinAeInfo.MeanLuma, state.Fps, state.IsConverged, state.IsExpMax};
+}
+
 float ISPController::get_exposure_time() {
-    Uapi_ExpQueryInfo_t exp_query_info;
+    Uapi_ExpQueryInfo_t exp_query_info{};
     if (rk_aiq_user_api2_ae_queryExpResInfo(m_impl->aiq_ctx, &exp_query_info) == XCAM_RETURN_NO_ERROR) {
         // Assume NORMAL mode / 假定为 NORMAL 模式。
         return exp_query_info.LinAeInfo.LinearExp.integration_time;
@@ -206,8 +221,9 @@ void ISPController::set_exposure_gain(int gain) {
     if (get_exposure_mode() != "manual") {
         throw std::runtime_error("Must be in 'manual' exposure mode to set exposure gain.");
     }
-    Uapi_ExpSwAttrV2_t expSwAttr;
-    rk_aiq_user_api2_ae_getExpSwAttr(m_impl->aiq_ctx, &expSwAttr);
+    Uapi_ExpSwAttrV2_t expSwAttr{};
+    if (rk_aiq_user_api2_ae_getExpSwAttr(m_impl->aiq_ctx, &expSwAttr) != XCAM_RETURN_NO_ERROR)
+        throw std::runtime_error("Failed to read AE attributes via rk_aiq API.");
     float gain_f = static_cast<float>(gain);
 
     // Assume NORMAL mode / 假定为 NORMAL 模式。
@@ -220,7 +236,7 @@ void ISPController::set_exposure_gain(int gain) {
 }
 
 int ISPController::get_exposure_gain() {
-    Uapi_ExpQueryInfo_t exp_query_info;
+    Uapi_ExpQueryInfo_t exp_query_info{};
     if (rk_aiq_user_api2_ae_queryExpResInfo(m_impl->aiq_ctx, &exp_query_info) == XCAM_RETURN_NO_ERROR) {
         // Assume NORMAL mode / 假定为 NORMAL 模式。
         return static_cast<int>(exp_query_info.LinAeInfo.LinearExp.analog_gain);
@@ -311,11 +327,13 @@ void ISPController::set_temporal_denoise_level(int level) {
 
 // --- Misc --- / --- 其他 ---
 void ISPController::set_frame_rate(int fps) {
-    if (fps != 0 && (fps < 10 || fps > 60)) {
-        throw std::invalid_argument("Frame rate " + std::to_string(fps) + " is out of the valid range [10, 60] (or 0 for auto).");
+    if (fps != 0 && (fps < 10 || fps > m_impl->max_fps)) {
+        throw std::invalid_argument("Frame rate " + std::to_string(fps) + " is out of the valid range [10, "
+                                    + std::to_string(m_impl->max_fps) + "] (or 0 for auto).");
     }
-    Uapi_ExpSwAttrV2_t expSwAttr;
-    rk_aiq_user_api2_ae_getExpSwAttr(m_impl->aiq_ctx, &expSwAttr);
+    Uapi_ExpSwAttrV2_t expSwAttr{};
+    if (rk_aiq_user_api2_ae_getExpSwAttr(m_impl->aiq_ctx, &expSwAttr) != XCAM_RETURN_NO_ERROR)
+        throw std::runtime_error("Failed to read frame rate via rk_aiq API.");
     expSwAttr.stAuto.stFrmRate.isFpsFix = (fps > 0);
     expSwAttr.stAuto.stFrmRate.FpsValue = (fps > 0) ? static_cast<float>(fps) : 25.0f; // Default to 25 if auto
     if (rk_aiq_user_api2_ae_setExpSwAttr(m_impl->aiq_ctx, expSwAttr) != XCAM_RETURN_NO_ERROR) {

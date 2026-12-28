@@ -86,7 +86,7 @@ Logic checks enumerate all 65,536 byte pairs. SHIFT retains exploratory captures
 
 ## 实测范围 / Measured scope
 
-本地 RV1106 验证覆盖上述全部公开算子类别，包含原有入口、补齐模式和组合路径。参考包括整数真值、OpenCV、源数据及保留输出校验、重复运行、尺寸切换和硬件中断。不同组件记录各自的构建、脚本和运行库指纹；以下范围不表示所有参数和所有图像已被穷举。
+RV1106 板端验证覆盖上述全部公开算子类别，包含原有入口、补齐模式和组合路径。参考包括整数真值、OpenCV、源数据及保留输出校验、重复运行、尺寸切换和硬件中断。不同组件记录各自的构建、脚本和运行库指纹；以下范围不表示所有参数和所有图像已被穷举。
 
 Local RV1106 checks cover every public operator category above using integer truth, OpenCV, source preservation, retained outputs, repetition, dimension changes and submission evidence. Each capture retains its build, script and runtime provenance. This does not exhaust every parameter or image.
 

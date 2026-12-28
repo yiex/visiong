@@ -17,6 +17,7 @@ class Mat;
 }
 
 class RgaDmaBuffer;
+namespace visiong { struct RgaSource; struct MediaReader; }
 
 
 class ImageBuffer {
@@ -25,17 +26,30 @@ private:
     std::shared_ptr<RgaDmaBuffer> m_dma_buf_sptr;
     void* m_vir_addr;
     size_t m_size;
-    std::vector<unsigned char> m_user_data;
+    mutable std::vector<unsigned char> m_user_data;
     bool m_is_zero_copy;
-    std::shared_ptr<void> m_external_keep_alive;
+    bool m_full_range = false;  // Unmarked external NV12/NV21 retains the legacy video-range default.
+    mutable std::shared_ptr<void> m_external_keep_alive;
     MB_BLK m_mb_blk;
     int m_dma_fd;
     mutable std::unique_ptr<ImageBuffer> m_cached_bgr;
     mutable std::unique_ptr<ImageBuffer> m_cached_gray;
+    friend struct visiong::RgaSource;
+    friend struct visiong::MediaReader;
+    friend class IVE;
+    friend class CaptureV4L2;
+    static ImageBuffer allocate_dma(int width, int height, PIXEL_FORMAT_E format, bool cached);
+    std::shared_ptr<RgaDmaBuffer> rga_input(std::shared_ptr<RgaDmaBuffer>* upload_cache = nullptr) const;
+    ImageBuffer transform_impl(int w, int h, PIXEL_FORMAT_E format,
+                               std::tuple<int, int, int, int> roi, int flags) const;
 
 public:
     const ImageBuffer& get_bgr_version() const;
     const ImageBuffer& get_gray_version() const;
+    void invalidate_conversions() const {
+        m_cached_bgr.reset();
+        m_cached_gray.reset();
+    }
 
     void save_hsv_bin(const std::string& filepath) const;
     void save_jpg(const std::string& filepath, int quality = 75) const;
@@ -75,6 +89,8 @@ public:
     ImageBuffer(int w, int h, PIXEL_FORMAT_E fmt, std::vector<unsigned char>&& data);
     ImageBuffer(int w, int h, PIXEL_FORMAT_E fmt, void* ptr, size_t size, std::shared_ptr<void> keep_alive);
     ImageBuffer(int w, int h, PIXEL_FORMAT_E fmt, MB_BLK mb_blk);
+    // The owning pool must survive until RK_MPI_MB_ReleaseMB has returned.
+    ImageBuffer(int w, int h, PIXEL_FORMAT_E fmt, MB_BLK mb_blk, std::shared_ptr<void> pool);
     ImageBuffer(int w, int h, PIXEL_FORMAT_E fmt, std::shared_ptr<RgaDmaBuffer> dma_buf);
     ~ImageBuffer();
 
@@ -91,8 +107,14 @@ public:
     const void* get_data() const;
     void* get_data();
     size_t get_size() const;
+    // Keep the current allocation (including a V4L2 lease) alive even when
+    // this ImageBuffer is rebound to a different pixel format.
+    std::shared_ptr<void> retain_storage() const;
     bool is_valid() const;
     bool is_zero_copy() const { return m_is_zero_copy; }
+    bool full_range_yuv() const noexcept { return m_full_range; }
+    // Descriptor only. Does not remap samples or affect an already submitted frame.
+    void set_yuv_full_range(bool full);
     MB_BLK get_mb_blk() const { return m_mb_blk; }
     int get_dma_fd() const { return m_dma_fd; }
 
@@ -189,9 +211,24 @@ public:
         int roi_x,
         int roi_y) const;
     ImageBuffer copy() const;
+    // Upload CPU storage once. An existing DMA image retains the original owner and pitch.
+    ImageBuffer to_dma() const;
+    // Share the Y plane without converting color or acquiring a second camera slot.
+    ImageBuffer luma() const;
+    // Neutralize NV12/NV21 color in place. Pixels in the Y plane are unchanged.
+    ImageBuffer& clear_chroma();
+    // True only for an owned RGA allocation without a second ImageBuffer or pinned view.
+    bool has_exclusive_rga_storage() const noexcept;
+    // Detach pinned, foreign or queued pixels before drawing a composite.
+    void make_overlay_writable();
+    bool is_dma() const noexcept { return m_is_zero_copy && m_dma_fd >= 0; }
     ImageBuffer to_format(PIXEL_FORMAT_E new_format) const;
     ImageBuffer to_grayscale() const;
     ImageBuffer resize(int new_width, int new_height) const;
+    // A zero rectangle selects the full input. Preserve YUV edge colors
+    // on resize by default. fast=true allows combined scaling and CSC.
+    ImageBuffer transform(int w, int h, PIXEL_FORMAT_E output_format = RK_FMT_BUTT,
+                          std::tuple<int, int, int, int> roi = {}, int rotation = 0, bool fast = false) const;
     ImageBuffer crop(const std::tuple<int, int, int, int>& rect_tuple) const;
     ImageBuffer letterbox(int target_width, int target_height, std::tuple<unsigned char, unsigned char, unsigned char> color) const;
 

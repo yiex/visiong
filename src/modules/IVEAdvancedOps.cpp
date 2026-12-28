@@ -213,8 +213,8 @@ std::tuple<ImageBuffer, ImageBuffer, ImageBuffer> IVE::gmm_execute(
     validate_gmm_model(model, src.width, src.height, max_models);
     if (max_models > 1) visiong::ive_internal::require_gmm_separate_output_runtime();
     ensure_buffers(src.width, src.height);
-    copy_to_ive_buffer(src, m_img_u8c1_in1.get());
-    if (factor) copy_to_ive_buffer(*factor, m_img_u16c1_in1.get());
+    auto gray1 = gray_input(src);
+    if (factor) copy_to_ive_buffer(*factor, scratch(Slot::U16));
     model.prepare_gmm_locked(max_models > 1);
     try {
         if (first_frame) model.clear_locked();
@@ -226,8 +226,8 @@ std::tuple<ImageBuffer, ImageBuffer, ImageBuffer> IVE::gmm_execute(
             }
             zero_gmm_memory(model.m_gmm_output);
             result = visiong::ive_internal::gmm_separate_output(
-                *m_img_u8c1_in1, factor ? m_img_u16c1_in1.get() : nullptr,
-                *m_img_u8c1_out1, *m_img_u8c1_out2, model.m_gmm_matched,
+                gray1, factor ? scratch(Slot::U16) : nullptr,
+                *scratch(Slot::Out1), *scratch(Slot::Out2), model.m_gmm_matched,
                 model.mem_info, model.m_gmm_output, max_models, first_frame, count);
             if (result == RK_SUCCESS) std::swap(model.mem_info, model.m_gmm_output);
         } else {
@@ -236,19 +236,19 @@ std::tuple<ImageBuffer, ImageBuffer, ImageBuffer> IVE::gmm_execute(
                 IVE_GMM2_CTRL_S control{};
                 initialize_gmm_control(control, first_frame);
                 control.u8UseVarFactor = 1;
-                result = RK_MPI_IVE_GMM2(&handle, m_img_u8c1_in1.get(), m_img_u16c1_in1.get(),
-                    m_img_u8c1_out1.get(), m_img_u8c1_out2.get(), &model.m_gmm_matched,
+                result = RK_MPI_IVE_GMM2(&handle, &gray1, scratch(Slot::U16),
+                    scratch(Slot::Out1), scratch(Slot::Out2), &model.m_gmm_matched,
                     &model.mem_info, &control, RK_TRUE);
             } else {
                 IVE_GMM_CTRL_S control{};
                 initialize_gmm_control(control, first_frame);
-                result = RK_MPI_IVE_GMM(&handle, m_img_u8c1_in1.get(), m_img_u8c1_out1.get(),
-                    m_img_u8c1_out2.get(), &model.m_gmm_matched, &model.mem_info, &control, RK_TRUE);
+                result = RK_MPI_IVE_GMM(&handle, &gray1, scratch(Slot::Out1),
+                    scratch(Slot::Out2), &model.m_gmm_matched, &model.mem_info, &control, RK_TRUE);
             }
         }
         if (result != RK_SUCCESS) throw std::runtime_error("Hardware GMM failed with error code: " + std::to_string(result));
-        auto foreground = copy_from_ive_buffer(m_img_u8c1_out1.get(), m_width, m_height);
-        auto background = copy_from_ive_buffer(m_img_u8c1_out2.get(), m_width, m_height);
+        auto foreground = copy_from_ive_buffer(scratch(Slot::Out1), m_width, m_height);
+        auto background = copy_from_ive_buffer(scratch(Slot::Out2), m_width, m_height);
         auto matched = return_matched ? copy_from_ive_buffer(&model.m_gmm_matched, m_width, m_height) : ImageBuffer();
         model.m_algorithm = algorithm;
         model.m_gmm_models = max_models;
@@ -270,7 +270,7 @@ ImageBuffer IVE::lbp(const ImageBuffer& src, bool abs_mode, int threshold) {
         throw std::invalid_argument("LBP threshold must be [-128,127] in NORMAL mode or [0,255] in ABS mode.");
     }
     ensure_buffers(src.width, src.height);
-    copy_to_ive_buffer(src, m_img_u8c1_in1.get());
+    auto gray1 = gray_input(src);
     
     IVE_LBP_CTRL_S stCtrl; 
     memset(&stCtrl, 0, sizeof(stCtrl)); 
@@ -282,11 +282,12 @@ ImageBuffer IVE::lbp(const ImageBuffer& src, bool abs_mode, int threshold) {
         stCtrl.un8BitThr.s8Val = static_cast<int8_t>(threshold);
     }
     
+    auto gray_out = gray_output();
     IVE_HANDLE handle;
-    if (RK_MPI_IVE_LBP(&handle, m_img_u8c1_in1.get(), m_img_u8c1_out1.get(), &stCtrl, RK_TRUE) != RK_SUCCESS) {
+    if (RK_MPI_IVE_LBP(&handle, &gray1, &gray_out.image, &stCtrl, RK_TRUE) != RK_SUCCESS) {
         throw std::runtime_error("RK_MPI_IVE_LBP failed.");
     }
-    return copy_from_ive_buffer(m_img_u8c1_out1.get(), m_width, m_height);
+    return finish_gray(gray_out);
 }
 
 std::tuple<ImageBuffer, ImageBuffer> IVE::norm_grad(const ImageBuffer& src) {
@@ -315,19 +316,19 @@ std::tuple<ImageBuffer, ImageBuffer, ImageBuffer> IVE::norm_grad_config(
     if (norm > 15) throw std::invalid_argument("Normalized gradient shift must be in [0,15].");
     if (!mask.empty() && mask.size() != 25) throw std::invalid_argument("Normalized gradient mask must contain 25 coefficients.");
     ensure_buffers(src.width, src.height);
-    copy_to_ive_buffer(src, m_img_u8c1_in1.get());
+    auto gray1 = gray_input(src);
     IVE_NORM_GRAD_CTRL_S stCtrl{};
     // Compute both hardware planes before selecting or packing public outputs. / 先计算硬件双分量，再选择或打包对外输出。
     stCtrl.enOutCtrl = IVE_NORM_GRAD_OUT_CTRL_HOR_AND_VER;
     stCtrl.u8Norm = norm;
     const RK_S8 default_mask[25] = { -1, -2, 0, 2, 1, -4, -8, 0, 8, 4, -6, -12, 0, 12, 6, -4, -8, 0, 8, 4, -1, -2, 0, 2, 1 };
     std::memcpy(stCtrl.as8Mask, mask.empty() ? default_mask : mask.data(), sizeof(stCtrl.as8Mask));
-    IVE_IMAGE_S horizontal = *m_img_u8c1_out1;
-    IVE_IMAGE_S vertical = *m_img_u8c1_out2;
+    IVE_IMAGE_S horizontal = *scratch(Slot::Out1);
+    IVE_IMAGE_S vertical = *scratch(Slot::Out2);
     horizontal.enType = IVE_IMAGE_TYPE_S8C1;
     vertical.enType = IVE_IMAGE_TYPE_S8C1;
     IVE_HANDLE handle;
-    if (RK_MPI_IVE_NormGrad(&handle, m_img_u8c1_in1.get(), &horizontal, &vertical, nullptr, &stCtrl, RK_TRUE) != RK_SUCCESS) {
+    if (RK_MPI_IVE_NormGrad(&handle, &gray1, &horizontal, &vertical, nullptr, &stCtrl, RK_TRUE) != RK_SUCCESS) {
         throw std::runtime_error("RK_MPI_IVE_NormGrad failed.");
     }
     ImageBuffer result_h;
@@ -409,21 +410,16 @@ std::tuple<std::vector<IVEMotionVector>, std::vector<uint16_t>> IVE::lk_optical_
         throw std::invalid_argument("LKOpticalFlow requires images of at least 64x64.");
     }
     const RK_U32 pyramid_size = lk_pyramid_workspace_size(prev_img.width, prev_img.height);
-    if (!m_lk_pyramid_mem) {
-        auto workspace = std::make_unique<IVE_MEM_INFO_S>();
-        if (create_mem_info(workspace.get(), pyramid_size * 2) != RK_SUCCESS) {
-            throw std::runtime_error("LKOpticalFlow: Failed to allocate pyramid workspace.");
-        }
-        m_lk_pyramid_mem = std::move(workspace);
-    }
+    ensure_lk();
+    reserve(m_lk_pyramid_mem, pyramid_size * 2);
 
     std::unique_ptr<ImageBuffer> prev_holder;
     std::unique_ptr<ImageBuffer> next_holder;
     const ImageBuffer& prev_gray = ensure_gray_input(prev_img, prev_holder);
     const ImageBuffer& next_gray = ensure_gray_input(next_img, next_holder);
 
-    copy_to_ive_buffer(prev_gray, m_img_u8c1_in1.get());
-    copy_to_ive_buffer(next_gray, m_img_u8c1_in2.get());
+    auto gray1 = gray_input(prev_gray);
+    auto gray2 = gray_input(next_gray, Slot::In2);
 
     // End CPU access before submitting DMA, including freshly initialized outputs.
     // 提交 DMA 前结束 CPU 访问，新初始化的输出缓冲区也需同步。
@@ -455,13 +451,13 @@ std::tuple<std::vector<IVEMotionVector>, std::vector<uint16_t>> IVE::lk_optical_
     pyramid_ctrl.stPyramidMem = *m_lk_pyramid_mem;
     pyramid_ctrl.stPyramidMem.u32Size = pyramid_size;
     IVE_HANDLE handle{};
-    RK_S32 ret = RK_MPI_IVE_Pyramid_Create(&handle, m_img_u8c1_in1.get(), previous_pyramid, &pyramid_ctrl, true);
+    RK_S32 ret = RK_MPI_IVE_Pyramid_Create(&handle, &gray1, previous_pyramid, &pyramid_ctrl, true);
     if (ret != RK_SUCCESS) {
         throw std::runtime_error("LKOpticalFlow: Failed to build the previous pyramid: " + std::to_string(ret));
     }
     pyramid_ctrl.stPyramidMem.u64PhyAddr += pyramid_size;
     pyramid_ctrl.stPyramidMem.u64VirAddr += pyramid_size;
-    ret = RK_MPI_IVE_Pyramid_Create(&handle, m_img_u8c1_in2.get(), current_pyramid, &pyramid_ctrl, true);
+    ret = RK_MPI_IVE_Pyramid_Create(&handle, &gray2, current_pyramid, &pyramid_ctrl, true);
     if (ret != RK_SUCCESS) {
         throw std::runtime_error("LKOpticalFlow: Failed to build the current pyramid: " + std::to_string(ret));
     }
@@ -517,10 +513,11 @@ std::vector<IVEMotionVector> IVE::lk_optical_flow_single(
 std::vector<std::tuple<int, int>> IVE::st_corner(const ImageBuffer& src, uint16_t max_corners, uint16_t min_dist, uint8_t quality_level) {
     std::lock_guard<std::mutex> lock(m_mutex);
     ensure_buffers(src.width, src.height);
+    ensure_corners(true, true);
 
     std::unique_ptr<ImageBuffer> src_holder;
     const ImageBuffer& gray = ensure_gray_input(src, src_holder);
-    copy_to_ive_buffer(gray, m_img_u8c1_in1.get());
+    auto gray1 = gray_input(gray);
     for (const auto* memory : {m_st_candi_corner_mem.get(), m_st_corner_info_mem.get()}) {
         IveCpuAccess access(memory->u64VirAddr);
         std::memset(reinterpret_cast<void*>(memory->u64VirAddr), 0, memory->u32Size);
@@ -534,7 +531,7 @@ std::vector<std::tuple<int, int>> IVE::st_corner(const ImageBuffer& src, uint16_
     std::memset(&stCandiCtrl, 0, sizeof(stCandiCtrl));
     stCandiCtrl.u0q8QualityLevel = quality_level;
 
-    ret = RK_MPI_IVE_STCandiCorner(&handle, m_img_u8c1_in1.get(), m_st_candi_corner_mem.get(), &stCandiCtrl, RK_TRUE);
+    ret = RK_MPI_IVE_STCandiCorner(&handle, &gray1, m_st_candi_corner_mem.get(), &stCandiCtrl, RK_TRUE);
     if (ret != RK_SUCCESS) {
         throw std::runtime_error("RK_MPI_IVE_STCandiCorner failed: " + std::to_string(ret));
     }
@@ -550,7 +547,7 @@ std::vector<std::tuple<int, int>> IVE::st_corner(const ImageBuffer& src, uint16_
     {
         IveCpuAccess output_access(m_st_corner_info_mem->u64VirAddr);
     }
-    ret = RK_MPI_IVE_STCorner(&handle, m_img_u8c1_in1.get(), m_st_candi_corner_mem.get(), m_st_corner_info_mem.get(), &stCornerCtrl, RK_TRUE);
+    ret = RK_MPI_IVE_STCorner(&handle, &gray1, m_st_candi_corner_mem.get(), m_st_corner_info_mem.get(), &stCornerCtrl, RK_TRUE);
     if (ret != RK_SUCCESS) {
         throw std::runtime_error("RK_MPI_IVE_STCorner failed: " + std::to_string(ret));
     }
@@ -575,9 +572,10 @@ std::vector<std::tuple<int, int, int>> IVE::st_corner_candidates(const ImageBuff
         throw std::invalid_argument("Shi-Tomasi candidates require a valid image no larger than 2048x2048.");
     }
     ensure_buffers(src.width, src.height);
+    ensure_corners(true, false);
     std::unique_ptr<ImageBuffer> holder;
     const auto& gray = ensure_gray_input(src, holder);
-    copy_to_ive_buffer(gray, m_img_u8c1_in1.get());
+    auto gray1 = gray_input(gray);
     {
         IveCpuAccess access(m_st_candi_corner_mem->u64VirAddr);
         std::memset(reinterpret_cast<void*>(m_st_candi_corner_mem->u64VirAddr), 0, m_st_candi_corner_mem->u32Size);
@@ -585,7 +583,7 @@ std::vector<std::tuple<int, int, int>> IVE::st_corner_candidates(const ImageBuff
     IVE_ST_CANDI_CORNER_CTRL_S control{};
     control.u0q8QualityLevel = quality_level;
     IVE_HANDLE handle{};
-    const RK_S32 ret = RK_MPI_IVE_STCandiCorner(&handle, m_img_u8c1_in1.get(),
+    const RK_S32 ret = RK_MPI_IVE_STCandiCorner(&handle, &gray1,
             m_st_candi_corner_mem.get(), &control, true);
     if (ret != RK_SUCCESS) throw std::runtime_error("RK_MPI_IVE_STCandiCorner failed: " + std::to_string(ret));
     IveCpuAccess access(m_st_candi_corner_mem->u64VirAddr);
@@ -617,9 +615,10 @@ std::vector<std::tuple<int, int, int>> IVE::st_corner_sorted(
     }
     if (max_corners == 0) return {};
     ensure_buffers(src.width, src.height);
+    ensure_corners(false, true);
     std::unique_ptr<ImageBuffer> holder;
     const auto& gray = ensure_gray_input(src, holder);
-    copy_to_ive_buffer(gray, m_img_u8c1_in1.get());
+    auto gray1 = gray_input(gray);
     for (const auto* memory : {m_st_ctrl_mem.get(), m_st_corner_info_mem.get()}) {
         IveCpuAccess access(memory->u64VirAddr);
         std::memset(reinterpret_cast<void*>(memory->u64VirAddr), 0, memory->u32Size);
@@ -630,7 +629,7 @@ std::vector<std::tuple<int, int, int>> IVE::st_corner_sorted(
     control.u16MaxCornerNum = std::min<uint16_t>(IVE_ST_MAX_CORNER_NUM, max_corners);
     control.u16MinDist = min_dist;
     IVE_HANDLE handle{};
-    const RK_S32 ret = RK_MPI_IVE_STCorner_Sorted(&handle, m_img_u8c1_in1.get(),
+    const RK_S32 ret = RK_MPI_IVE_STCorner_Sorted(&handle, &gray1,
             m_st_corner_info_mem.get(), &control, true);
     if (ret != RK_SUCCESS) throw std::runtime_error("RK_MPI_IVE_STCorner_Sorted failed: " + std::to_string(ret));
     IveCpuAccess access(m_st_corner_info_mem->u64VirAddr);
@@ -658,7 +657,7 @@ void IVE::match_bg_model(const ImageBuffer& current_img, IVEModel& bg_model, uin
     std::unique_ptr<ImageBuffer> holder;
     const auto& frame = background_frame(current_img, holder);
     ensure_buffers(frame.width, frame.height);
-    copy_to_ive_buffer(frame, m_img_u8c1_in1.get());
+    auto gray1 = gray_input(frame);
     IVE_DATA_S stBgModel = background_model_data(bg_model, frame.width, frame.height);
     IVE_MATCH_BG_MODEL_CTRL_S stCtrl;
     memset(&stCtrl, 0, sizeof(stCtrl));
@@ -670,7 +669,7 @@ void IVE::match_bg_model(const ImageBuffer& current_img, IVEModel& bg_model, uin
     if (bg_model.m_algorithm == IVEModel::Algorithm::Uninitialized) bg_model.clear_locked();
 
     IVE_HANDLE handle;
-    if (RK_MPI_IVE_MatchBgModel(&handle, m_img_u8c1_in1.get(), &stBgModel, &stCtrl, RK_TRUE) != RK_SUCCESS) {
+    if (RK_MPI_IVE_MatchBgModel(&handle, &gray1, &stBgModel, &stCtrl, RK_TRUE) != RK_SUCCESS) {
         bg_model.m_algorithm = IVEModel::Algorithm::Uninitialized;
         throw std::runtime_error("RK_MPI_IVE_MatchBgModel failed.");
     }
@@ -688,17 +687,17 @@ std::tuple<ImageBuffer, ImageBuffer> IVE::update_bg_model(const ImageBuffer& cur
     std::unique_ptr<ImageBuffer> holder;
     const auto& frame = background_frame(current_img, holder);
     ensure_buffers(frame.width, frame.height);
-    copy_to_ive_buffer(frame, m_img_u8c1_in1.get());
+    auto gray1 = gray_input(frame);
     IVE_DATA_S stBgModel = background_model_data(bg_model, frame.width, frame.height);
     IVE_UPDATE_BG_MODEL_CTRL_S stCtrl; memset(&stCtrl, 0, sizeof(stCtrl));
     stCtrl.u32CurFrmNum = frame_num; stCtrl.u8CodeWordNum = 3; stCtrl.u8TimeThr = 50; stCtrl.u8DiffMaxThr = 10; stCtrl.u8DiffMinThr = 10; stCtrl.u8FastLearnRate = 4; stCtrl.u8Alpha = 4;
     IVE_HANDLE handle;
-    if (RK_MPI_IVE_UpdateBgModel(&handle, m_img_u8c1_in1.get(), &stBgModel, m_img_u8c1_out1.get(), m_img_u8c1_out2.get(), &stCtrl, RK_TRUE) != RK_SUCCESS) {
+    if (RK_MPI_IVE_UpdateBgModel(&handle, &gray1, &stBgModel, scratch(Slot::Out1), scratch(Slot::Out2), &stCtrl, RK_TRUE) != RK_SUCCESS) {
         bg_model.m_algorithm = IVEModel::Algorithm::Uninitialized;
         throw std::runtime_error("RK_MPI_IVE_UpdateBgModel failed.");
     }
-    return std::make_tuple(copy_from_ive_buffer(m_img_u8c1_out1.get(), current_img.width, current_img.height),
-                           copy_from_ive_buffer(m_img_u8c1_out2.get(), current_img.width, current_img.height));
+    return std::make_tuple(copy_from_ive_buffer(scratch(Slot::Out1), current_img.width, current_img.height),
+                           copy_from_ive_buffer(scratch(Slot::Out2), current_img.width, current_img.height));
 }
 
 std::tuple<ImageBuffer, ImageBuffer> IVE::sad(const ImageBuffer& src1, const ImageBuffer& src2, IVE_SAD_MODE_E mode, uint16_t threshold, uint8_t min_val, uint8_t max_val) {
@@ -729,8 +728,8 @@ std::tuple<ImageBuffer, ImageBuffer> IVE::sad_config(
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         ensure_buffers(src1.width, src1.height);
-        copy_to_ive_buffer(src1, m_img_u8c1_in1.get());
-        copy_to_ive_buffer(src2, m_img_u8c1_in2.get());
+        auto gray1 = gray_input(src1);
+        auto gray2 = gray_input(src2, Slot::In2);
         const auto compute_sad = [&](IVE_SAD_OUT_BITS_E bits) {
             IVE_IMAGE_S output{};
             if (create_image(&output, bits == IVE_SAD_OUT_16_BITS ? IVE_IMAGE_TYPE_U16C1 : IVE_IMAGE_TYPE_U8C1,
@@ -750,7 +749,7 @@ std::tuple<ImageBuffer, ImageBuffer> IVE::sad_config(
             control.enOutMode = IVE_SAD_OUT_MODE_SAD;
             control.enOutBits = bits;
             IVE_HANDLE handle{};
-            const RK_S32 ret = RK_MPI_IVE_SAD(&handle, m_img_u8c1_in1.get(), m_img_u8c1_in2.get(),
+            const RK_S32 ret = RK_MPI_IVE_SAD(&handle, &gray1, &gray2,
                                              &output, nullptr, &control, true);
             if (ret != RK_SUCCESS) throw std::runtime_error("RK_MPI_IVE_SAD failed: " + std::to_string(ret));
             return copy_from_ive_buffer(&output, out_w, out_h);

@@ -1,3 +1,4 @@
+// VisionG maintains the documentation in this copy of the OpenCV header.
 // This file is part of OpenCV project.
 // It is subject to the license terms in the LICENSE file found in the top-level directory
 // of this distribution and at http://opencv.org/license.html.
@@ -222,7 +223,6 @@ OPENCV_HAL_IMPL_RVV_NOTHING_REINTERPRET(float32, f32)
 #if CV_SIMD_SCALABLE_64F
 OPENCV_HAL_IMPL_RVV_NOTHING_REINTERPRET(float64, f64)
 #endif
-// TODO: can be simplified by using overloaded RV intrinsic
 #define OPENCV_HAL_IMPL_RVV_NATIVE_REINTERPRET(_Tpvec1, _Tpvec2, suffix1, suffix2, nsuffix1, nsuffix2) \
 inline v_##_Tpvec1 v_reinterpret_as_##suffix1(const v_##_Tpvec2& v) \
 { \
@@ -796,7 +796,7 @@ inline _Tpvec v_##op (const _Tpvec& a, const _Tpvec& b) \
     auto z = __riscv_vfmv_v_f_##suffix##m2(0, VLEN); \
     auto res = __riscv_vfmerge(z, ones.d, diff, VLEN); \
     return _Tpvec(res); \
-} //TODO
+}
 
 #define OPENCV_HAL_IMPL_RVV_UNSIGNED_CMP(_Tpvec, suffix) \
 OPENCV_HAL_IMPL_RVV_INT_CMP_OP(_Tpvec, eq, __riscv_vmseq, suffix) \
@@ -1517,7 +1517,7 @@ inline void v_zip(const v_float64& a0, const v_float64& a1, v_float64& b0, v_flo
             VTraits<v_uint32>::vlanes())));
 #if 0
     vfloat64m4_t temp = __riscv_vcreate_v_f64m2_f64m4(a0, a1);
-#else // TODO: clean up when RVV Intrinsic is frozen.
+#else
     vfloat64m4_t temp = __riscv_vlmul_ext_f64m4(a0);
     temp = __riscv_vset(temp, 1, a1);
 #endif
@@ -2145,7 +2145,7 @@ inline v_float64 v_dotprod_expand_fast(const v_int32& a, const v_int32& b, const
 { return v_add(v_dotprod_expand_fast(a, b) , c); }
 #endif
 
-// TODO: only 128 bit now.
+// This implementation supports 128-bit vectors.
 inline v_float32 v_matmul(const v_float32& v, const v_float32& mat0,
                             const v_float32& mat1, const v_float32& mat2,
                             const v_float32& mat3)
@@ -2158,7 +2158,7 @@ inline v_float32 v_matmul(const v_float32& v, const v_float32& mat0,
     return res;
 }
 
-// TODO: only 128 bit now.
+// This implementation supports 128-bit vectors.
 inline v_float32 v_matmuladd(const v_float32& v, const v_float32& mat0,
                                const v_float32& mat1, const v_float32& mat2,
                                const v_float32& a)

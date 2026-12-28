@@ -1,3 +1,4 @@
+// VisionG maintains the documentation in this copy of the OpenCV header.
 // This file is part of OpenCV project.
 // It is subject to the license terms in the LICENSE file found in the top-level directory
 // of this distribution and at http://opencv.org/license.html
@@ -1060,7 +1061,6 @@ OPENCV_HAL_IMPL_VSX_MULADD(v_float64x2)
 inline v_int32x4 v_muladd(const v_int32x4& a, const v_int32x4& b, const v_int32x4& c)
 { return v_add(v_mul(a,  b), c); }
 
-// TODO: exp, log, sin, cos
 
 /** Absolute values **/
 inline v_uint8x16 v_abs(const v_int8x16& x)
@@ -1388,7 +1388,6 @@ inline v_float32x4 v_load_expand(const hfloat* ptr)
 
 inline void v_pack_store(hfloat* ptr, const v_float32x4& v)
 {
-// fixme: Is there any builtin op or intrinsic that cover "xvcvsphp"?
 #if CV_VSX3 && !defined(CV_COMPILER_VSX_BROKEN_ASM)
     vec_ushort8 vf16;
     __asm__ __volatile__ ("xvcvsphp %x0,%x1" : "=wa" (vf16) : "wa" (v.val));

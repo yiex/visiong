@@ -311,8 +311,7 @@ PyAPI_FUNC(int) PyObject_DelItem(PyObject *o, PyObject *key);
 
 /* === Old Buffer API ============================================ */
 
-/* FIXME:  usage of these should all be replaced in Python itself
-   but for backwards compatibility we will implement them.
+/* Retained for backwards compatibility.
    Their usage without a corresponding "unlock" mechanism
    may create issues (but they would already be there). */
 

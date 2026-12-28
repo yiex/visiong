@@ -35,7 +35,6 @@ struct sdp_ssrc_t
 {
 	uint32_t ssrc;
 
-	// TODO: 
 	// ssrc attribute(s)
 	// multiple ssrc
 	// ssrc-group

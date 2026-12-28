@@ -2,7 +2,9 @@
 #ifndef VISIONG_MODULES_MPPENCODERMANAGER_H
 #define VISIONG_MODULES_MPPENCODERMANAGER_H
 
+#include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <vector>
 
@@ -24,6 +26,17 @@ struct MppConfig {
 
 enum class MppCodec { JPEG = 0, H264 = 1, H265 = 2 };
 enum class MppRcMode { CBR = 0, VBR = 1 };
+
+// Borrowed from the MPP output ring for the duration of a synchronous call.
+// A packet crossing the ring boundary has a non-empty second span.
+struct MppJpegView {
+    const unsigned char* first;
+    size_t first_size;
+    const unsigned char* second;
+    size_t second_size;
+    bool dma_input;
+};
+using MppJpegSink = std::function<bool(const MppJpegView&)>;
 
 struct MppEncodedPacket {
     std::vector<unsigned char> data;
@@ -83,6 +96,8 @@ class MppEncoderManager {
     bool canReconfigure(int channel_id) const;
 
     std::vector<unsigned char> encodeToJpeg(const ImageBuffer& img, int quality);
+    // The sink must finish reading before returning and must not re-enter this channel.
+    bool encodeJpegTo(int channel_id, const ImageBuffer& img, int quality, const MppJpegSink& sink);
     bool encodeToVideo(const ImageBuffer& img,
                        MppCodec codec,
                        int quality,
@@ -108,6 +123,8 @@ class MppEncoderManager {
     void releaseMppIfUnused(int channel_id);
 
   private:
+    bool encodeImageImpl(int channel_id, const ImageBuffer& img, MppCodec codec, int quality,
+                         MppEncodedPacket& out_packet, int fps, MppRcMode rc_mode, const MppJpegSink* sink);
     MppEncoderManager();
     ~MppEncoderManager();
     MppEncoderManager(const MppEncoderManager&) = delete;

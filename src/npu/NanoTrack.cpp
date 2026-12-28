@@ -2,6 +2,7 @@
 #include "visiong/npu/NanoTrack.h"
 
 #include "visiong/core/ImageBuffer.h"
+#include "visiong/core/BufferStateMachine.h"
 #include "core/internal/logger.h"
 
 #include <opencv2/core.hpp>
@@ -38,6 +39,7 @@ RgbMatInput to_rgb_mat(const ImageBuffer& image) {
         throw std::runtime_error("NanoTrack: failed to prepare RGB888 input.");
     }
 
+    visiong::bufstate::prepare_cpu_read(*rgb);
     cv::Mat rgb_view(rgb->height, rgb->w_stride, CV_8UC3, const_cast<void*>(rgb->get_data()));
     out.mat = rgb_view(cv::Rect(0, 0, rgb->width, rgb->height));
     return out;

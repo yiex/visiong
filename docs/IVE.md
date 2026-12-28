@@ -130,9 +130,9 @@ The uint8 NumPy importer pads odd dimensions to even sizes with zeros when copyi
 
 The public pyramid includes the source as level zero. Each subsequent level applies a 5×5 binomial Gaussian kernel with replicated edges, shifts the integer sum right by eight and selects even coordinates with floor-sized dimensions. It composes Filter and DMA and is validated separately from LK's native pyramid. Level zero shares the source image.
 
-`rgb_to_yuv` 返回 NV12；`yuv_to_rgb` 和 `yuv_to_hsv` 接受 NV12/NV21。YUV 输入默认使用视频范围。处理由 `rgb_to_yuv(..., full_range=True)` 生成的图像时，反向转换应显式传入 `input_full_range=True`。RGB→HSV 的四个 BT601/BT709、full/limited 模式在实测库中完全一致，输出均为全范围 HSV888；不能用 `full_range=False` 请求视频范围 HSV。其定点规则与 OpenCV `COLOR_RGB2HSV_FULL` 有系统性差异，详见 [HSV 兼容模型](IVE_HSV.md)。
+`rgb_to_yuv` 返回带范围标记的 NV12。`yuv_to_rgb` 和 `yuv_to_hsv` 接受 NV12/NV21，默认读取图像的 `yuv_range`，未标记的字节输入沿用视频范围。可用 `input_full_range` 覆盖。全范围 NV21 的连续 DMA 图像可先用 RVE 分别映射两个平面，再送入硬件颜色转换。RGB→HSV 的四个 BT601/BT709、full/limited 模式在实测库中完全一致，输出均为全范围 HSV888。其定点规则与 OpenCV `COLOR_RGB2HSV_FULL` 有系统性差异，详见 [HSV 兼容模型](IVE_HSV.md)。
 
-`rgb_to_yuv` returns NV12; YUV-to-RGB/HSV accepts NV12 or NV21. YUV input defaults to video range. Pass `input_full_range=True` when converting full-range YUV back. The four RGB-to-HSV mode flags produce identical full-range HSV888 on the tested runtime. Its fixed-point rules differ from OpenCV; see the linked compatibility model.
+`rgb_to_yuv` returns NV12 tagged with its range. YUV-to-RGB/HSV reads the input range from NV12 or NV21 images. Untagged input bytes use video range. Use `input_full_range` to override the tag. The four RGB-to-HSV modes return identical full-range HSV888 on this runtime. See the linked compatibility model for the fixed-point differences from OpenCV.
 
 形态学输入为 0/255 二值 GRAY8，核尺寸为 3 或 5。有符号转换使用 NEON 准备数据，再调用硬件缩放；SDK 的 16 位转换入口会按无符号输入解释数据，不能直接传入带符号位模式。
 

@@ -3,6 +3,9 @@
 #include "visiong/core/ImageBuffer.h"
 #include "visiong/core/RgaHelper.h"
 #include "core/internal/rga_utils.h"
+#include "core/internal/rga_source.h"
+#include "modules/internal/display_geometry.h"
+#include "visiong/core/BufferStateMachine.h"
 #include "visiong/common/pixel_format.h"
 #include "common/internal/dma_alloc.h"
 #include "im2d.hpp"
@@ -36,7 +39,7 @@ struct RectROI {
 };
 
 struct DisplayTask {
-    std::unique_ptr<ImageBuffer> image;
+    ImageBuffer image;
     RectROI roi;
 };
 
@@ -58,7 +61,8 @@ struct DisplayFB::Impl {
     int line_length = 0;
     int screen_format_mpi = RK_FMT_BUTT;
     std::thread display_thread;
-    std::mutex task_mutex;
+    std::mutex task_mutex, release_mutex;
+    bool busy = false, last_ok = true;
     std::condition_variable task_cv;
     std::unique_ptr<DisplayTask> latest_task;
 };
@@ -474,18 +478,23 @@ DisplayFB::DisplayFB(Mode mode)
 
 DisplayFB::~DisplayFB() { release(); }
 
+bool DisplayFB::flush(int timeout_ms) {
+    if (timeout_ms < 0) throw std::invalid_argument("Framebuffer timeout must be nonnegative");
+    std::unique_lock<std::mutex> lock(m_impl->task_mutex);
+    return m_impl->task_cv.wait_for(lock,std::chrono::milliseconds(timeout_ms),[this] {
+        return !m_impl->busy && !m_impl->latest_task;
+    }) && m_impl->last_ok;
+}
+
 void DisplayFB::release() {
-    if (m_impl->is_running) {
-        VISIONG_LOG_INFO("DisplayFB", "Releasing...");
-        m_impl->is_running = false;
-        m_impl->task_cv.notify_all();
-        if (m_impl->display_thread.joinable()) { m_impl->display_thread.join(); }
-        VISIONG_LOG_INFO("DisplayFB", "Thread joined.");
-    }
+    std::lock_guard<std::mutex> release_lock(m_impl->release_mutex);
     {
         std::lock_guard<std::mutex> lock(m_impl->task_mutex);
-        m_impl->latest_task.reset();
+        m_impl->is_running = false;
     }
+    m_impl->task_cv.notify_all();
+    // Even a worker which failed during initialization must be joined.
+    if (m_impl->display_thread.joinable()) m_impl->display_thread.join();
     if (m_impl->fb_mem && m_impl->fb_mem != MAP_FAILED) { munmap(m_impl->fb_mem, m_impl->screen_size); m_impl->fb_mem = nullptr; }
     if (m_impl->fb_fd >= 0) { close(m_impl->fb_fd); m_impl->fb_fd = -1; }
     if (m_impl->initialized.exchange(false)) {
@@ -494,7 +503,7 @@ void DisplayFB::release() {
     VISIONG_LOG_INFO("DisplayFB", "Released.");
 }
 
-bool DisplayFB::is_initialized() const { return m_impl->initialized.load(); }
+bool DisplayFB::is_initialized() const { return m_impl->initialized.load() && m_impl->is_running; }
 
 bool DisplayFB::display(const ImageBuffer& img_buf) { return display(img_buf, std::make_tuple(0, 0, 0, 0)); }
 
@@ -509,6 +518,7 @@ bool DisplayFB::display(const ImageBuffer& img_buf, const std::tuple<int, int, i
             return true;
         }
     }
+    if (!m_impl->is_running || !img_buf.is_valid()) return false;
     ImageBuffer owned_copy(img_buf);
     return display(std::move(owned_copy), roi);
 }
@@ -522,15 +532,19 @@ bool DisplayFB::display(ImageBuffer&& img_buf, const std::tuple<int, int, int, i
     else normalized_roi = {roi_x, roi_y, roi_w, roi_h};
 
     auto task = std::make_unique<DisplayTask>();
-    task->image = std::make_unique<ImageBuffer>(std::move(img_buf));
-    task->roi = normalized_roi;
+    task->roi = clamp_and_align_roi(normalized_roi, img_buf);
+    // Never run the destructor of a foreign NumPy owner on the display
+    // thread. Joining that thread may be done while Python holds the GIL.
+    if (img_buf.is_zero_copy() && !img_buf.is_dma()) task->image = img_buf.copy();
+    else task->image = std::move(img_buf);
     
     {
         std::lock_guard<std::mutex> lock(m_impl->task_mutex);
+        if (!m_impl->is_running) return false;
         m_impl->latest_task = std::move(task);
     }
 
-    m_impl->task_cv.notify_one();
+    m_impl->task_cv.notify_all();
     
     return true;
 }
@@ -561,39 +575,34 @@ void DisplayFB::display_thread_func() {
         screen_cpu_buf.resize(m_impl->screen_size);
     } catch (const std::exception& e) {
         VISIONG_LOG_ERROR("DisplayFB", "Display thread fatal error: " << e.what());
-        m_impl->is_running = false;
+        {
+            std::lock_guard<std::mutex> lock(m_impl->task_mutex);
+            m_impl->is_running = false;
+            m_impl->last_ok = false;
+            m_impl->latest_task.reset();
+        }
+        m_impl->task_cv.notify_all();
         return;
     }
 
-    while (m_impl->is_running) {
+    for (;;) {
         std::unique_ptr<DisplayTask> task_to_process;
-
-        if (m_impl->mode == Mode::LOW_REFRESH) {
+        {
             std::unique_lock<std::mutex> lock(m_impl->task_mutex);
-            m_impl->task_cv.wait_for(lock, std::chrono::milliseconds(200),
-                               [this] { return m_impl->latest_task != nullptr || !m_impl->is_running; });
-            if (!m_impl->is_running) break;
-            if (m_impl->latest_task) task_to_process = std::move(m_impl->latest_task);
-        } else {
-            std::unique_lock<std::mutex> lock(m_impl->task_mutex);
-            m_impl->task_cv.wait(lock, [this]{ return m_impl->latest_task != nullptr || !m_impl->is_running; });
-            if (!m_impl->is_running) break;
-            if (m_impl->latest_task) task_to_process = std::move(m_impl->latest_task);
+            m_impl->task_cv.wait(lock, [this]{ return m_impl->latest_task || !m_impl->is_running; });
+            if (!m_impl->latest_task) break;
+            task_to_process = std::move(m_impl->latest_task);
+            m_impl->busy = true;
         }
-
-        if (!task_to_process) continue;
-        
-        const ImageBuffer& current_image = *task_to_process->image;
+        bool ok = true;
+        const ImageBuffer& current_image = task_to_process->image;
         bool is_grayscale = (current_image.format == visiong::kGray8Format);
 
         try {
-            const RectROI roi = clamp_and_align_roi(task_to_process->roi, current_image);
-            float scale = std::min(static_cast<float>(m_impl->screen_width) / roi.w, static_cast<float>(m_impl->screen_height) / roi.h);
-            int new_w = static_cast<int>(roi.w * scale) & ~1, new_h = static_cast<int>(roi.h * scale) & ~1;
-            if (new_w <= 0 || new_h <= 0) {
-                throw std::runtime_error("DisplayFB computed invalid scaled size.");
-            }
-            int pad_x = (m_impl->screen_width - new_w) / 2, pad_y = (m_impl->screen_height - new_h) / 2;
+            const RectROI roi = task_to_process->roi;
+            const auto fit = visiong::DisplayGeometry::fit(roi.w, roi.h, m_impl->screen_width,
+                                                           m_impl->screen_height);
+            const int new_w = fit.w, new_h = fit.h, pad_x = fit.x, pad_y = fit.y;
 
             if (!is_grayscale) {
                 const bool can_use_src_zero_copy = current_image.is_zero_copy() && current_image.get_dma_fd() >= 0;
@@ -601,17 +610,14 @@ void DisplayFB::display_thread_func() {
                 const im_rect dst_rect = {pad_x, pad_y, new_w, new_h};
                 constexpr uint32_t kBlackFillColor = 0xFF000000;
 
+                if ((new_w != m_impl->screen_width || new_h != m_impl->screen_height) &&
+                    imfill(screen_dma_buf_color->get_buffer(),full_rect,kBlackFillColor) != IM_STATUS_SUCCESS)
+                    throw std::runtime_error("DisplayFB RGA imfill failed.");
                 if (can_use_src_zero_copy) {
-                    RgaDmaBuffer src_wrapper(current_image.get_dma_fd(), const_cast<void*>(current_image.get_data()),
-                                             current_image.get_size(), current_image.width, current_image.height,
-                                             static_cast<int>(current_image.format), current_image.w_stride,
-                                             current_image.h_stride);
-                    dma_sync_cpu_to_device(src_wrapper.get_fd());
+                    visiong::RgaSource source(current_image);
+                    visiong::bufstate::prepare_device_read(current_image,visiong::bufstate::BufferOwner::RGA);
                     im_rect src_rect = {roi.x, roi.y, roi.w, roi.h};
-                    if (imfill(screen_dma_buf_color->get_buffer(), full_rect, kBlackFillColor) != IM_STATUS_SUCCESS) {
-                        throw std::runtime_error("DisplayFB RGA imfill failed.");
-                    }
-                    if (improcess(src_wrapper.get_buffer(), screen_dma_buf_color->get_buffer(), {}, src_rect, dst_rect,
+                    if (improcess(source.current->get_buffer(), rga_rgb_target(screen_dma_buf_color->get_buffer(), current_image.full_range_yuv()), {}, src_rect, dst_rect,
                                   {}, IM_SYNC) != IM_STATUS_SUCCESS) {
                         throw std::runtime_error("DisplayFB RGA improcess (zero-copy ROI) failed.");
                     }
@@ -626,10 +632,7 @@ void DisplayFB::display_thread_func() {
                     }
                     copy_roi_to_dma_buffer(current_image, roi, *cached_src_dma);
                     im_rect src_rect = {0, 0, roi.w, roi.h};
-                    if (imfill(screen_dma_buf_color->get_buffer(), full_rect, kBlackFillColor) != IM_STATUS_SUCCESS) {
-                        throw std::runtime_error("DisplayFB RGA imfill failed.");
-                    }
-                    if (improcess(cached_src_dma->get_buffer(), screen_dma_buf_color->get_buffer(), {}, src_rect,
+                    if (improcess(cached_src_dma->get_buffer(), rga_rgb_target(screen_dma_buf_color->get_buffer(), current_image.full_range_yuv()), {}, src_rect,
                                   dst_rect, {}, IM_SYNC) != IM_STATUS_SUCCESS) {
                         throw std::runtime_error("DisplayFB RGA improcess (CPU ROI upload) failed.");
                     }
@@ -714,8 +717,16 @@ void DisplayFB::display_thread_func() {
                 memcpy(m_impl->fb_mem, screen_cpu_buf.data(), m_impl->screen_size);
             }
         } catch (const std::exception& e) {
+            ok = false;
             VISIONG_LOG_ERROR("DisplayFB", "Display thread processing error: " << e.what());
         }
+        task_to_process.reset();
+        {
+            std::lock_guard<std::mutex> lock(m_impl->task_mutex);
+            m_impl->last_ok = ok;
+            m_impl->busy = false;
+        }
+        m_impl->task_cv.notify_all();
     }
     VISIONG_LOG_INFO("DisplayFB", "Display thread exited.");
 }

@@ -3,6 +3,7 @@
 #define VISIONG_MODULES_ISPCONTROLLER_H
 
 #include <memory>
+#include "visiong/core/ExposureInfo.h"
 #include <string>
 
 typedef struct rk_aiq_sys_ctx_s rk_aiq_sys_ctx_t;
@@ -12,6 +13,7 @@ struct ISPControllerImpl;
 class ISPController {
   public:
     explicit ISPController(rk_aiq_sys_ctx_t* aiq_ctx);
+    ISPController(rk_aiq_sys_ctx_t* aiq_ctx, int max_fps);
     ~ISPController();
 
     ISPController(const ISPController&) = delete;
@@ -54,6 +56,7 @@ class ISPController {
     std::string get_exposure_mode();
     float get_exposure_time();
     int get_exposure_gain();
+    CameraExposureInfo get_exposure_info() const;
 
   private:
     std::unique_ptr<ISPControllerImpl> m_impl;

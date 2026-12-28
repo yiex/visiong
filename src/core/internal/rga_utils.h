@@ -6,7 +6,14 @@
 
 #include "visiong/core/RgaHelper.h"
 
-struct ImageBuffer;
+class ImageBuffer;
+
+// Per-operation CSC settings must not outlive this conversion. A cached
+// tensor or display target can alternate between RGB and full/video YUV.
+inline rga_buffer_t rga_rgb_target(rga_buffer_t target, bool full_yuv) {
+    if (full_yuv) target.color_space_mode = IM_YUV_TO_RGB_BT601_FULL;
+    return target;
+}
 
 int get_bpp_for_format(int format);
 const char* PixelFormatToString(int format);
@@ -26,7 +33,8 @@ void rga_letterbox_op(const RgaDmaBuffer& src_dma,
                       const RgaDmaBuffer& dst_dma,
                       std::tuple<uint8_t, uint8_t, uint8_t> color,
                       bool sync_src_cpu_to_device = true,
-                      bool sync_dst_device_to_cpu = true);
+                      bool sync_dst_device_to_cpu = true,
+                      bool full_yuv = false);
 void rga_letterbox_yuv_op(const rga_buffer_t& src_buf,
                           const RgaDmaBuffer& dst_dma_buf,
                           int scaled_w,

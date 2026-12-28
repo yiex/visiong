@@ -1838,7 +1838,7 @@ void render_color_to_transfer(ImplT& impl,
                                   image.h_stride);
         dma_sync_cpu_to_device(src_wrapper.get_fd());
         const im_rect src_rect = {target.roi.x, target.roi.y, target.roi.w, target.roi.h};
-        if (improcess(src_wrapper.get_buffer(), impl.screen_dma->get_buffer(), {}, src_rect, dst_rect, {}, IM_SYNC) !=
+        if (improcess(src_wrapper.get_buffer(), rga_rgb_target(impl.screen_dma->get_buffer(), image.full_range_yuv()), {}, src_rect, dst_rect, {}, IM_SYNC) !=
             IM_STATUS_SUCCESS) {
             throw std::runtime_error("[DisplaySPI] RGA zero-copy render failed.");
         }
@@ -1854,7 +1854,7 @@ void render_color_to_transfer(ImplT& impl,
         }
         copy_roi_to_dma_buffer(image, target.roi, *impl.cached_src_dma);
         const im_rect src_rect = {0, 0, target.roi.w, target.roi.h};
-        if (improcess(impl.cached_src_dma->get_buffer(), impl.screen_dma->get_buffer(), {}, src_rect, dst_rect, {},
+        if (improcess(impl.cached_src_dma->get_buffer(), rga_rgb_target(impl.screen_dma->get_buffer(), image.full_range_yuv()), {}, src_rect, dst_rect, {},
                       IM_SYNC) != IM_STATUS_SUCCESS) {
             throw std::runtime_error("[DisplaySPI] RGA render failed.");
         }
@@ -1905,7 +1905,7 @@ std::vector<uint8_t> render_roi_to_rgb565_be(const ImageBuffer& image, const Rec
                                   image.h_stride);
         dma_sync_cpu_to_device(src_wrapper.get_fd());
         const im_rect src_rect = {roi.x, roi.y, roi.w, roi.h};
-        if (improcess(src_wrapper.get_buffer(), dst_dma.get_buffer(), {}, src_rect, dst_rect, {}, IM_SYNC) !=
+        if (improcess(src_wrapper.get_buffer(), rga_rgb_target(dst_dma.get_buffer(), image.full_range_yuv()), {}, src_rect, dst_rect, {}, IM_SYNC) !=
             IM_STATUS_SUCCESS) {
             throw std::runtime_error("[DisplaySPI] RGA area zero-copy render failed.");
         }
@@ -1913,7 +1913,7 @@ std::vector<uint8_t> render_roi_to_rgb565_be(const ImageBuffer& image, const Rec
         RgaDmaBuffer src_dma(roi.w, roi.h, image.format);
         copy_roi_to_dma_buffer(image, roi, src_dma);
         const im_rect src_rect = {0, 0, roi.w, roi.h};
-        if (improcess(src_dma.get_buffer(), dst_dma.get_buffer(), {}, src_rect, dst_rect, {}, IM_SYNC) !=
+        if (improcess(src_dma.get_buffer(), rga_rgb_target(dst_dma.get_buffer(), image.full_range_yuv()), {}, src_rect, dst_rect, {}, IM_SYNC) !=
             IM_STATUS_SUCCESS) {
             throw std::runtime_error("[DisplaySPI] RGA area render failed.");
         }

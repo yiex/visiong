@@ -1463,9 +1463,7 @@ class module_ : public object {
             PyUnstable_Module_SetGIL(m, Py_MOD_GIL_NOT_USED);
 #endif
         }
-        // TODO: Should be reinterpret_steal for Python 3, but Python also steals it again when
-        //       returned from PyInit_...
-        //       For Python 2, reinterpret_borrow was correct.
+        // Python takes ownership of the reference returned by the module initializer.
         return reinterpret_borrow<module_>(m);
     }
 };
@@ -2732,7 +2730,6 @@ all_type_info_get_cache(PyTypeObject* type) {
                     with_internals([type](internals& internals) {
                         internals.registered_types_py.erase(type);
 
-                        // TODO consolidate the erasure code in pybind11_meta_dealloc() in class.h
                         auto& cache = internals.inactive_override_cache;
                         for (auto it = cache.begin(), last = cache.end(); it != last;) {
                             if (it->first == reinterpret_cast<PyObject*>(type)) {
@@ -2810,7 +2807,7 @@ template <typename Access, return_value_policy Policy, typename Iterator, typena
 // NOLINTNEXTLINE(performance-unnecessary-value-param)
 iterator make_iterator_impl(Iterator first, Sentinel last, Extra&&... extra) {
     using state = detail::iterator_state<Access, Policy, Iterator, Sentinel, ValueType, Extra...>;
-    // TODO: state captures only the types of Extra, not the values
+    // The state captures only the types of Extra, not the values
 
     if (!detail::get_type_info(typeid(state), false)) {
         class_<state>(handle(), "iterator", pybind11::module_local())

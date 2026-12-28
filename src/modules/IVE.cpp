@@ -74,6 +74,8 @@ struct PersistentMmzBuffer {
 struct CscMmzCache {
     PersistentMmzBuffer src;
     PersistentMmzBuffer dst;
+    PersistentMmzBuffer range[2];
+    ImageBuffer hsv;
 };
 
 thread_local CscMmzCache g_csc_mmz_cache;
@@ -134,13 +136,12 @@ void release_ive_runtime() {
 }
 
 void init_ive_log_from_env() {
-    static bool inited = false;
-    if (inited) return;
-    const char* env = std::getenv("VISIONG_IVE_LOG");
-    if (env && (env[0] == '1' || env[0] == 'y' || env[0] == 'Y')) {
-        g_ive_log_enabled.store(true);
-    }
-    inited = true;
+    static std::once_flag initialized;
+    std::call_once(initialized, [] {
+        const char* env = std::getenv("VISIONG_IVE_LOG");
+        if (env && (env[0] == '1' || env[0] == 'y' || env[0] == 'Y'))
+            g_ive_log_enabled.store(true);
+    });
 }
 
 void copy_image_rows(
@@ -247,6 +248,51 @@ void bind_yuv420sp_second_plane(T* image, int stride, int height) {
     image->au32Stride[1] = stride;
     image->au64PhyAddr[1] = image->au64PhyAddr[0] + static_cast<RK_U64>(stride) * height;
     image->au64VirAddr[1] = image->au64VirAddr[0] + static_cast<RK_U64>(stride) * height;
+}
+
+// RK CSC consumes video-range VU. Transform the two planes directly in
+// contiguous DMA storage, retaining the exact rounding of copy_image_rows.
+// Never change the source: the encoder and detector can read it concurrently.
+bool normalize_nv21(IVE_IMAGE_S& src, RK_U32 bytes) {
+    if (src.u32Width < 16 || src.u32Height < 32 || src.u32Width > 4096) return false;
+    auto& cache = g_csc_mmz_cache;
+    if (!cache.src.ensure_size(bytes)) return false;
+    IVE_IMAGE_S converted = src;
+    converted.au64PhyAddr[0] = cache.src.phy;
+    converted.au64VirAddr[0] = cache.src.vir;
+    bind_yuv420sp_second_plane(&converted, src.au32Stride[0], src.u32Height);
+    IVE_MAP_CTRL_S ctrl{};
+    ctrl.enMode = IVE_MAP_MODE_U8;
+    for (unsigned plane = 0; plane < 2; ++plane) {
+        auto& table = cache.range[plane];
+        if (!table.vir) {
+            if (!table.ensure_size(256)) return false;
+            auto* p = reinterpret_cast<unsigned char*>(table.vir);
+            if (mmz_flush_start(p) != RK_SUCCESS) { table.reset(); return false; }
+            for (unsigned i = 0; i < 256; ++i)
+                p[i] = static_cast<unsigned char>(16 + (i * (plane ? 224 : 219) + 127) / 255);
+            if (mmz_flush_end(p) != RK_SUCCESS) { table.reset(); return false; }
+        }
+        IVE_MEM_INFO_S lut{};
+        lut.u64PhyAddr = table.phy;
+        lut.u64VirAddr = table.vir;
+        lut.u32Size = 256;
+        const auto gray_plane = [plane](const IVE_IMAGE_S& img) {
+            IVE_IMAGE_S out{};
+            out.enType = IVE_IMAGE_TYPE_U8C1;
+            out.u32Width = img.u32Width;
+            out.u32Height = img.u32Height >> plane;
+            out.au32Stride[0] = img.au32Stride[plane];
+            out.au64VirAddr[0] = img.au64VirAddr[plane];
+            out.au64PhyAddr[0] = img.au64PhyAddr[plane];
+            return out;
+        };
+        auto in = gray_plane(src), out = gray_plane(converted);
+        IVE_HANDLE handle{};
+        if (RK_MPI_IVE_Map(&handle, &in, &lut, &out, &ctrl, RK_TRUE) != RK_SUCCESS) return false;
+    }
+    src = converted;
+    return true;
 }
 
 ImageBuffer convert_from_yuv420sp(
@@ -379,13 +425,14 @@ IVEModel::~IVEModel() {
 }
 
 // --- IVE Singleton Implementation --- / --- IVE 单例实现 ---
-IVE& IVE::get_instance() {
+std::shared_ptr<IVE> IVE::shared_instance() {
     init_ive_log_from_env();
-    thread_local std::unique_ptr<IVE> instance;
-    if (!instance) {
-        instance.reset(new IVE());
-    }
-    return *instance;
+    thread_local std::shared_ptr<IVE> instance(new IVE());
+    return instance;
+}
+
+IVE& IVE::get_instance() {
+    return *shared_instance();
 }
 
 void IVE::set_log_enabled(bool enabled) {
@@ -398,6 +445,7 @@ bool IVE::is_log_enabled() {
 
 IVE::IVE() {
     retain_ive_runtime();
+    if (const char* mode = std::getenv("VISIONG_IVE_DMA")) m_use_dma = std::strcmp(mode, "0") != 0;
     if (g_ive_log_enabled.load()) {
         VISIONG_LOG_INFO("IVE", "IVE engine instance created for current thread.");
     }
@@ -411,134 +459,177 @@ IVE::~IVE() {
     }
 }
 
+IVE::TransferStats IVE::stats() const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_stats;
+}
+
 void IVE::release_buffers() {
-    if (m_width == 0 && m_height == 0) return;
-    auto free_image = [](std::unique_ptr<IVE_IMAGE_S>& p) {
-        if (p) {
-            free_mmz(p->au64PhyAddr[0], p->au64VirAddr[0]);
-            p.reset();
+    for (auto& image : m_scratch) {
+        free_mmz(image.au64PhyAddr[0], image.au64VirAddr[0]);
+        image = {};
+    }
+    // A frame, ndarray, preview task or inference job may still hold the allocation.
+    for (auto& image : m_gray_pool) image = {};
+    auto release = [](std::unique_ptr<IVE_MEM_INFO_S>& block) {
+        if (block) {
+            free_mmz(block->u64PhyAddr, block->u64VirAddr);
+            block.reset();
         }
     };
-    auto free_mem = [](std::unique_ptr<IVE_MEM_INFO_S>& p) {
-        if (p) {
-            free_mmz(p->u64PhyAddr, p->u64VirAddr);
-            p.reset();
-        }
-    };
-    free_image(m_img_u8c1_in1);
-    free_image(m_img_u8c1_in2);
-    free_image(m_img_u8c1_out1);
-    free_image(m_img_u8c1_out2);
-    free_image(m_img_s16c1_out1);
-    free_image(m_img_s16c1_out2);
-    free_image(m_img_u16c1_in1);
-    free_image(m_img_u64c1_out1);
-    free_mem(m_mem_info);
-    free_mem(m_lk_pts_mem);
-    free_mem(m_lk_next_pts_mem);
-    free_mem(m_lk_status_mem);
-    free_mem(m_lk_error_mem);
-    free_mem(m_lk_pyramid_mem);
-    free_mem(m_st_candi_corner_mem);
-    free_mem(m_st_corner_info_mem);
-    free_mem(m_st_ctrl_mem);
-
-    m_width = 0;
-    m_height = 0;
-    if (g_ive_log_enabled.load()) {
-        VISIONG_LOG_INFO("IVE", "IVE buffers released.");
-    }
-}
-void IVE::create_and_check_buffer(std::unique_ptr<IVE_IMAGE_S>& img, IVE_IMAGE_TYPE_E type, int width, int height, const std::string& name) {
-    img = std::make_unique<IVE_IMAGE_S>();
-    if (create_image(img.get(), type, width, height) != RK_SUCCESS) {
-        throw std::runtime_error("IVE Failed to create buffer: " + name);
-    }
+    release(m_mem_info);
+    release(m_lk_pts_mem);
+    release(m_lk_next_pts_mem);
+    release(m_lk_status_mem);
+    release(m_lk_error_mem);
+    release(m_lk_pyramid_mem);
+    release(m_st_candi_corner_mem);
+    release(m_st_corner_info_mem);
+    release(m_st_ctrl_mem);
+    m_width = m_height = 0;
 }
 
-// Called with m_mutex held by the public API; no nested locking here. / 调用到这里时 public API 已持有 m_mutex，因此此处不再做嵌套加锁。
 void IVE::ensure_buffers(int width, int height) {
-    if (width <= 0 || height <= 0 || width > 4096 || height > 4096) {
+    if (width <= 0 || height <= 0 || width > 4096 || height > 4096)
         throw std::invalid_argument("IVE image dimensions must be in [1,4096].");
-    }
-    if (m_width == width && m_height == height) {
-        return;
-    }
-
+    if (m_width == width && m_height == height) return;
     release_buffers();
-
     m_width = width;
     m_height = height;
+}
 
-    try {
-        // 1) Shared image workspaces. / 1）共享图像工作区。
-        create_and_check_buffer(m_img_u8c1_in1, IVE_IMAGE_TYPE_U8C1, m_width, m_height, "u8c1_in1");
-        create_and_check_buffer(m_img_u8c1_in2, IVE_IMAGE_TYPE_U8C1, m_width, m_height, "u8c1_in2");
-        create_and_check_buffer(m_img_u8c1_out1, IVE_IMAGE_TYPE_U8C1, m_width, m_height, "u8c1_out1");
-        create_and_check_buffer(m_img_u8c1_out2, IVE_IMAGE_TYPE_U8C1, m_width, m_height, "u8c1_out2");
-        create_and_check_buffer(m_img_s16c1_out1, IVE_IMAGE_TYPE_S16C1, m_width, m_height, "s16c1_out1");
-        create_and_check_buffer(m_img_s16c1_out2, IVE_IMAGE_TYPE_S16C1, m_width, m_height, "s16c1_out2");
-        create_and_check_buffer(m_img_u16c1_in1, IVE_IMAGE_TYPE_U16C1, m_width, m_height, "u16c1_in1");
-        create_and_check_buffer(m_img_u64c1_out1, IVE_IMAGE_TYPE_U64C1, m_width, m_height, "u64c1_out1");
+IVE_IMAGE_S* IVE::scratch(Slot slot) {
+    auto& image = m_scratch[static_cast<size_t>(slot)];
+    if (image.au64VirAddr[0]) return &image;
+    IVE_IMAGE_TYPE_E type = IVE_IMAGE_TYPE_U8C1;
+    switch (slot) {
+        case Slot::S16A:
+        case Slot::S16B: type = IVE_IMAGE_TYPE_S16C1; break;
+        case Slot::U16: type = IVE_IMAGE_TYPE_U16C1; break;
+        case Slot::U64: type = IVE_IMAGE_TYPE_U64C1; break;
+        default: break;
+    }
+    if (create_image(&image, type, m_width, m_height) != RK_SUCCESS)
+        throw std::runtime_error("IVE: failed to allocate a scratch image");
+    return &image;
+}
 
-        // 2) Shared metadata workspace. / 2）共享元数据工作区。
-        m_mem_info = std::make_unique<IVE_MEM_INFO_S>();
-        size_t mem_size = std::max({
-            (size_t)m_width * m_height * sizeof(RK_U32) + sizeof(IVE_CANNY_STACK_SIZE_S),
-            static_cast<size_t>(calc_stride(m_width)) * m_height * 6,
-            (size_t)sizeof(IVE_CCBLOB_S),
-            (size_t)sizeof(IVE_NCC_DST_MEM_S)
+void IVE::reserve(std::unique_ptr<IVE_MEM_INFO_S>& block, size_t bytes) {
+    if (block && block->u32Size >= bytes) return;
+    if (block) {
+        free_mmz(block->u64PhyAddr, block->u64VirAddr);
+        block.reset();
+    }
+    auto replacement = std::make_unique<IVE_MEM_INFO_S>();
+    if (bytes > std::numeric_limits<RK_U32>::max() ||
+        create_mem_info(replacement.get(), bytes) != RK_SUCCESS)
+        throw std::runtime_error("IVE: failed to allocate workspace");
+    block = std::move(replacement);
+}
+
+IVE_MEM_INFO_S* IVE::workspace(size_t bytes) {
+    if (!bytes) {
+        bytes = std::max({
+            size_t(m_width) * m_height * sizeof(RK_U32) + sizeof(IVE_CANNY_STACK_SIZE_S),
+            size_t(calc_stride(m_width)) * m_height * 6,
+            sizeof(IVE_CCBLOB_S),
+            sizeof(IVE_NCC_DST_MEM_S)
         });
-        if (create_mem_info(m_mem_info.get(), mem_size) != RK_SUCCESS) {
-            throw std::runtime_error("IVE Failed to create m_mem_info");
-        }
-
-        // 3. LK optical-flow temporary buffers. / 3）LK 光流临时缓冲区。
-        const int max_lk_points = LK_OPTICAL_FLOW_MAX_POINT_NUM;
-        m_lk_pts_mem = std::make_unique<IVE_MEM_INFO_S>();
-        if (create_mem_info(m_lk_pts_mem.get(), max_lk_points * sizeof(IVE_POINT_S25Q7_S)) != RK_SUCCESS) {
-            throw std::runtime_error("IVE Failed to create lk_pts_mem");
-        }
-        m_lk_next_pts_mem = std::make_unique<IVE_MEM_INFO_S>();
-        if (create_mem_info(m_lk_next_pts_mem.get(), max_lk_points * sizeof(IVE_POINT_S25Q7_S)) != RK_SUCCESS) {
-            throw std::runtime_error("IVE Failed to create lk_next_pts_mem");
-        }
-        m_lk_status_mem = std::make_unique<IVE_MEM_INFO_S>();
-        if (create_mem_info(m_lk_status_mem.get(), calc_stride(max_lk_points)) != RK_SUCCESS) {
-            throw std::runtime_error("IVE Failed to create lk_status_mem");
-        }
-        m_lk_error_mem = std::make_unique<IVE_MEM_INFO_S>();
-        if (create_mem_info(m_lk_error_mem.get(), calc_stride(max_lk_points * sizeof(IVE_U9Q7))) != RK_SUCCESS) {
-            throw std::runtime_error("IVE Failed to create lk_error_mem");
-        }
-
-        // 4) Shi-Tomasi temporary buffers. / 4）Shi-Tomasi 临时缓冲区。
-        m_st_candi_corner_mem = std::make_unique<IVE_MEM_INFO_S>();
-        // Candidate buffer size follows the vendor sample contract. / 候选缓冲区大小遵循厂商示例约定。
-        size_t candi_size = sizeof(IVE_ST_CANDI_STACK_SIZE_S) + (size_t)width * height * sizeof(RK_U16); 
-        if (create_mem_info(m_st_candi_corner_mem.get(), candi_size) != RK_SUCCESS) {
-            throw std::runtime_error("IVE Failed to create st_candi_corner_mem");
-        }
-        m_st_corner_info_mem = std::make_unique<IVE_MEM_INFO_S>();
-        if (create_mem_info(m_st_corner_info_mem.get(), sizeof(IVE_ST_CORNER_INFO_S)) != RK_SUCCESS) {
-            throw std::runtime_error("IVE Failed to create st_corner_info_mem");
-        }
-        
-        // 4) Internal ST-corner control workspace. / 4）内部 ST 角点控制工作区。
-        m_st_ctrl_mem = std::make_unique<IVE_MEM_INFO_S>();
-        size_t st_ctrl_mem_size = (size_t)calc_stride(width) * height + sizeof(IVE_ST_CORNER_MEM_S) * 2;
-        if (create_mem_info(m_st_ctrl_mem.get(), st_ctrl_mem_size) != RK_SUCCESS) {
-            throw std::runtime_error("IVE Failed to create st_ctrl_mem");
-        }
-
-    } catch (...) {
-        release_buffers();
-        throw;
     }
-    
-    if (g_ive_log_enabled.load()) {
-        VISIONG_LOG_INFO("IVE", "IVE buffers (re)allocated for " << m_width << "x" << m_height);
+    reserve(m_mem_info, bytes);
+    return m_mem_info.get();
+}
+
+void IVE::ensure_lk() {
+    const int n = LK_OPTICAL_FLOW_MAX_POINT_NUM;
+    reserve(m_lk_pts_mem, n * sizeof(IVE_POINT_S25Q7_S));
+    reserve(m_lk_next_pts_mem, n * sizeof(IVE_POINT_S25Q7_S));
+    reserve(m_lk_status_mem, calc_stride(n));
+    reserve(m_lk_error_mem, calc_stride(n * sizeof(IVE_U9Q7)));
+}
+
+void IVE::ensure_corners(bool candidates, bool results) {
+    if (candidates)
+        reserve(m_st_candi_corner_mem, sizeof(IVE_ST_CANDI_STACK_SIZE_S) + size_t(m_width) * m_height * sizeof(RK_U16));
+    if (results) {
+        reserve(m_st_corner_info_mem, sizeof(IVE_ST_CORNER_INFO_S));
+        reserve(m_st_ctrl_mem, size_t(calc_stride(m_width)) * m_height + sizeof(IVE_ST_CORNER_MEM_S) * 2);
     }
+}
+
+namespace {
+// RVE consumes contiguous physical addresses. Only use the Rockit mapping
+// for complete, correctly aligned images. Never infer an address from the FD.
+bool describe_dma(const ImageBuffer& src, IVE_IMAGE_S& desc, IVE_IMAGE_TYPE_E type, size_t bytes) {
+    if (!src.is_dma() || !src.is_valid() || src.get_mb_blk() == MB_INVALID_HANDLE ||
+        src.w_stride != calc_stride(src.width) || src.h_stride < src.height ||
+        !bytes || bytes > src.get_size() || bytes > std::numeric_limits<RK_U32>::max()) return false;
+    const auto phys = RK_MPI_MB_Handle2PhysAddr(src.get_mb_blk());
+    if (!phys || (phys & 15) || phys > std::numeric_limits<RK_U32>::max() - bytes) return false;
+    desc.enType = type;
+    desc.u32Width = src.width;
+    desc.u32Height = src.height;
+    desc.au32Stride[0] = src.w_stride;
+    desc.au64VirAddr[0] = reinterpret_cast<uintptr_t>(src.get_data());
+    desc.au64PhyAddr[0] = phys;
+    if (type == IVE_IMAGE_TYPE_YUV420SP)
+        bind_yuv420sp_second_plane(&desc, src.w_stride, src.h_stride);
+    return true;
+}
+
+bool describe_gray(const ImageBuffer& src, IVE_IMAGE_S& desc) {
+    return src.format == visiong::kGray8Format &&
+           describe_dma(src, desc, IVE_IMAGE_TYPE_U8C1, size_t(src.w_stride) * src.height);
+}
+}  // namespace
+
+IVE_IMAGE_S IVE::gray_input(const ImageBuffer& src, Slot slot) {
+    if (src.width != m_width || src.height != m_height)
+        throw std::invalid_argument("IVE input size mismatch");
+    IVE_IMAGE_S desc{};
+    if (m_use_dma && describe_gray(src, desc)) {
+        visiong::bufstate::prepare_device_read(src, visiong::bufstate::BufferOwner::IVE);
+        ++m_stats.gray_inputs_dma;
+        return desc;
+    }
+    auto* input = scratch(slot);
+    copy_to_ive_buffer(src, input);
+    ++m_stats.gray_inputs_copied;
+    return *input;
+}
+
+IVE::GrayOutput IVE::gray_output() {
+    GrayOutput out;
+    if (m_use_dma) {
+        for (auto& buf : m_gray_pool) {
+            if (buf.is_valid() && buf.m_mb_blk_handle_sptr.use_count() != 1) continue;
+            if (!buf.is_valid()) {
+                buf = ImageBuffer::allocate_dma(m_width, m_height, visiong::kGray8Format, false);
+            }
+            if (!describe_gray(buf, out.image)) {
+                buf = {};
+                m_use_dma = false;
+                break;
+            }
+            out.owner = buf;
+            visiong::bufstate::prepare_device_write(out.owner, visiong::bufstate::BufferOwner::IVE);
+            return out;
+        }
+        if (m_use_dma) ++m_stats.pool_exhausted;
+    }
+    // Bound CMA even if the caller keeps an unbounded list of output frames.
+    out.image = *scratch(Slot::Out1);
+    return out;
+}
+
+ImageBuffer IVE::finish_gray(GrayOutput& out) {
+    if (out.owner.is_valid()) {
+        visiong::bufstate::mark_device_write(out.owner, visiong::bufstate::BufferOwner::IVE);
+        ++m_stats.gray_outputs_dma;
+        return std::move(out.owner);
+    }
+    ++m_stats.gray_outputs_copied;
+    return copy_from_ive_buffer(&out.image, m_width, m_height);
 }
 
 void IVE::copy_to_ive_buffer(const ImageBuffer& src, IVE_IMAGE_S* dst) {
@@ -608,36 +699,37 @@ ImageBuffer IVE::copy_from_ive_buffer(const IVE_IMAGE_S* src, int expected_w, in
 ImageBuffer IVE::morph_op(const ImageBuffer& src, bool is_dilate, int kernel_size) {
     std::lock_guard<std::mutex> lock(m_mutex);
     ensure_buffers(src.width, src.height);
-    copy_to_ive_buffer(src, m_img_u8c1_in1.get());
+    auto gray1 = gray_input(src);
 
     RK_U8 mask[kFiveByFiveMaskArea];
     fill_morph_mask(mask, kernel_size);
 
+    auto gray_out = gray_output();
     IVE_HANDLE handle;
     if (kernel_size == 3) {
         // Use the 3x3 rank operator to avoid stale bits in the runtime's 5x5 mask.
         // 使用 3x3 秩滤波算子，避免运行库 5x5 模板寄存器残留旧掩码位。
         IVE_ORD_STAT_FILTER_CTRL_S ctrl{};
         ctrl.enMode = static_cast<IVE_ORD_STAT_FILTER_MODE_E>(is_dilate ? 2 : 0);
-        if (RK_MPI_IVE_OrdStatFilter(&handle, m_img_u8c1_in1.get(), m_img_u8c1_out1.get(), &ctrl, RK_TRUE) != RK_SUCCESS) {
+        if (RK_MPI_IVE_OrdStatFilter(&handle, &gray1, &gray_out.image, &ctrl, RK_TRUE) != RK_SUCCESS) {
             throw std::runtime_error("IVE 3x3 morphology failed.");
         }
     } else if (is_dilate) {
         IVE_DILATE_CTRL_S ctrl;
         std::memset(&ctrl, 0, sizeof(ctrl));
         std::memcpy(ctrl.au8Mask, mask, sizeof(mask));
-        if (RK_MPI_IVE_Dilate(&handle, m_img_u8c1_in1.get(), m_img_u8c1_out1.get(), &ctrl, RK_TRUE) != RK_SUCCESS) {
+        if (RK_MPI_IVE_Dilate(&handle, &gray1, &gray_out.image, &ctrl, RK_TRUE) != RK_SUCCESS) {
             throw std::runtime_error("RK_MPI_IVE_Dilate failed.");
         }
     } else {
         IVE_ERODE_CTRL_S ctrl;
         std::memset(&ctrl, 0, sizeof(ctrl));
         std::memcpy(ctrl.au8Mask, mask, sizeof(mask));
-        if (RK_MPI_IVE_Erode(&handle, m_img_u8c1_in1.get(), m_img_u8c1_out1.get(), &ctrl, RK_TRUE) != RK_SUCCESS) {
+        if (RK_MPI_IVE_Erode(&handle, &gray1, &gray_out.image, &ctrl, RK_TRUE) != RK_SUCCESS) {
             throw std::runtime_error("RK_MPI_IVE_Erode failed.");
         }
     }
-    return copy_from_ive_buffer(m_img_u8c1_out1.get(), m_width, m_height);
+    return finish_gray(gray_out);
 }
 
 // --- Public Methods --- / --- 公共方法 ---
@@ -647,7 +739,7 @@ ImageBuffer IVE::filter(const ImageBuffer& src, const std::vector<int8_t>& mask)
     if (src.format != visiong::kGray8Format) throw std::invalid_argument("filter requires a GRAY8 input.");
     if (mask.size() != 25) throw std::invalid_argument("filter mask must have 25 elements for a 5x5 kernel.");
     
-    copy_to_ive_buffer(src, m_img_u8c1_in1.get());
+    auto gray1 = gray_input(src);
     
     IVE_FILTER_CTRL_S ctrl;
     std::memset(&ctrl, 0, sizeof(ctrl));
@@ -663,12 +755,13 @@ ImageBuffer IVE::filter(const ImageBuffer& src, const std::vector<int8_t>& mask)
     }
     ctrl.u8Norm = calculated_norm;
     
+    auto gray_out = gray_output();
     IVE_HANDLE handle;
-    if (RK_MPI_IVE_Filter(&handle, m_img_u8c1_in1.get(), m_img_u8c1_out1.get(), &ctrl, RK_TRUE) != RK_SUCCESS) {
+    if (RK_MPI_IVE_Filter(&handle, &gray1, &gray_out.image, &ctrl, RK_TRUE) != RK_SUCCESS) {
         throw std::runtime_error("RK_MPI_IVE_Filter failed.");
     }
     
-    return copy_from_ive_buffer(m_img_u8c1_out1.get(), m_width, m_height);
+    return finish_gray(gray_out);
 }
 
 std::tuple<ImageBuffer, ImageBuffer> IVE::sobel(const ImageBuffer& src, IVE_SOBEL_OUT_CTRL_E out_ctrl, IVE_IMAGE_TYPE_E out_format) {
@@ -676,7 +769,7 @@ std::tuple<ImageBuffer, ImageBuffer> IVE::sobel(const ImageBuffer& src, IVE_SOBE
     ensure_buffers(src.width, src.height);
     if (src.format != visiong::kGray8Format) throw std::invalid_argument("sobel requires a GRAY8 input.");
     if (out_format != IVE_IMAGE_TYPE_S16C1 && out_format != IVE_IMAGE_TYPE_U8C1) throw std::invalid_argument("Sobel output format must be S16C1 or U8C1");
-    copy_to_ive_buffer(src, m_img_u8c1_in1.get());
+    auto gray1 = gray_input(src);
     
     IVE_SOBEL_CTRL_S ctrl; 
     memset(&ctrl, 0, sizeof(ctrl)); 
@@ -701,10 +794,10 @@ std::tuple<ImageBuffer, ImageBuffer> IVE::sobel(const ImageBuffer& src, IVE_SOBE
     memcpy(ctrl.as8Mask, mask, sizeof(mask));
     
     IVE_HANDLE handle;
-    IVE_DST_IMAGE_S* dst_h = (out_format == IVE_IMAGE_TYPE_S16C1) ? m_img_s16c1_out1.get() : m_img_u8c1_out1.get();
-    IVE_DST_IMAGE_S* dst_v = (out_format == IVE_IMAGE_TYPE_S16C1) ? m_img_s16c1_out2.get() : m_img_u8c1_out2.get();
+    IVE_DST_IMAGE_S* dst_h = (out_format == IVE_IMAGE_TYPE_S16C1) ? scratch(Slot::S16A) : scratch(Slot::Out1);
+    IVE_DST_IMAGE_S* dst_v = (out_format == IVE_IMAGE_TYPE_S16C1) ? scratch(Slot::S16B) : scratch(Slot::Out2);
     if (out_ctrl < IVE_SOBEL_OUT_CTRL_BOTH || out_ctrl >= IVE_SOBEL_OUT_CTRL_BUTT) throw std::invalid_argument("Invalid Sobel output direction.");
-    if (RK_MPI_IVE_Sobel(&handle, m_img_u8c1_in1.get(), dst_h, dst_v, &ctrl, RK_TRUE) != RK_SUCCESS) {
+    if (RK_MPI_IVE_Sobel(&handle, &gray1, dst_h, dst_v, &ctrl, RK_TRUE) != RK_SUCCESS) {
         throw std::runtime_error("RK_MPI_IVE_Sobel failed.");
     }
     ImageBuffer result_h = copy_from_ive_buffer(out_ctrl == IVE_SOBEL_OUT_CTRL_VER ? dst_v : dst_h, m_width, m_height);
@@ -723,11 +816,12 @@ ImageBuffer IVE::canny_ex(const ImageBuffer& src, uint16_t high_thresh, uint16_t
     std::lock_guard<std::mutex> lock(m_mutex);
     ensure_buffers(src.width, src.height);
     if (src.format != visiong::kGray8Format) throw std::invalid_argument("canny requires a GRAY8 input.");
-    copy_to_ive_buffer(src, m_img_u8c1_in1.get());
+    auto gray1 = gray_input(src);
     
     IVE_CANNY_EDGE_CTRL_S ctrl; 
     memset(&ctrl, 0, sizeof(ctrl)); 
-    ctrl.stMem = *m_mem_info.get(); 
+    auto* aux = workspace();
+    ctrl.stMem = *aux;
     ctrl.u16HighThr = high_thresh; 
     ctrl.u16LowThr = low_thresh;
     
@@ -741,11 +835,12 @@ ImageBuffer IVE::canny_ex(const ImageBuffer& src, uint16_t high_thresh, uint16_t
     };
     memcpy(ctrl.as8Mask, mask.empty() ? default_mask : mask.data(), sizeof(ctrl.as8Mask));
     
+    auto gray_out = gray_output();
     IVE_HANDLE handle;
-    if (RK_MPI_IVE_CannyEdge(&handle, m_img_u8c1_in1.get(), m_img_u8c1_out1.get(), nullptr, &ctrl, RK_TRUE) != RK_SUCCESS) {
+    if (RK_MPI_IVE_CannyEdge(&handle, &gray1, &gray_out.image, nullptr, &ctrl, RK_TRUE) != RK_SUCCESS) {
         throw std::runtime_error("RK_MPI_IVE_CannyEdge failed.");
     }
-    return copy_from_ive_buffer(m_img_u8c1_out1.get(), m_width, m_height);
+    return finish_gray(gray_out);
 }
 
 ImageBuffer IVE::mag_and_ang(const ImageBuffer& src, uint16_t threshold, bool return_magnitude) {
@@ -759,11 +854,12 @@ std::tuple<ImageBuffer, ImageBuffer> IVE::mag_and_ang_ex(const ImageBuffer& src,
     std::lock_guard<std::mutex> lock(m_mutex);
     ensure_buffers(src.width, src.height);
     if (src.format != visiong::kGray8Format) throw std::invalid_argument("mag_and_ang requires a GRAY8 input.");
-    copy_to_ive_buffer(src, m_img_u8c1_in1.get());
+    auto gray1 = gray_input(src);
     
     IVE_MAG_AND_ANG_CTRL_S ctrl; 
     memset(&ctrl, 0, sizeof(ctrl)); 
-    ctrl.stMem = *m_mem_info.get(); 
+    auto* aux = workspace();
+    ctrl.stMem = *aux;
     ctrl.u16Thr = threshold;
     
     // Use a 5x5 Scharr-like kernel as recommended for MagAndAng. / 按 MagAndAng 的建议使用 5x5 类 Scharr 卷积核。
@@ -777,13 +873,13 @@ std::tuple<ImageBuffer, ImageBuffer> IVE::mag_and_ang_ex(const ImageBuffer& src,
     memcpy(ctrl.as8Mask, mask.empty() ? default_mask : mask.data(), sizeof(ctrl.as8Mask));
     
     IVE_HANDLE handle;
-    IVE_IMAGE_S magnitude = *m_img_s16c1_out1;
+    IVE_IMAGE_S magnitude = *scratch(Slot::S16A);
     magnitude.enType = IVE_IMAGE_TYPE_U16C1;
-    if (RK_MPI_IVE_MagAndAng(&handle, m_img_u8c1_in1.get(), &magnitude, m_img_u8c1_out1.get(), &ctrl, RK_TRUE) != RK_SUCCESS) {
+    if (RK_MPI_IVE_MagAndAng(&handle, &gray1, &magnitude, scratch(Slot::Out1), &ctrl, RK_TRUE) != RK_SUCCESS) {
         throw std::runtime_error("RK_MPI_IVE_MagAndAng failed.");
     }
     ImageBuffer magnitude_image = copy_from_ive_buffer(&magnitude, m_width, m_height);
-    ImageBuffer angle_image = copy_from_ive_buffer(m_img_u8c1_out1.get(), m_width, m_height);
+    ImageBuffer angle_image = copy_from_ive_buffer(scratch(Slot::Out1), m_width, m_height);
     if (threshold != 0) {
         // The runtime ignores u16Thr. Apply the public inclusive minimum after the hardware computation.
         // 运行库忽略 u16Thr；硬件计算后按公开的包含等号的最小幅值规则抑制输出。
@@ -840,6 +936,7 @@ ImageBuffer IVE::morphology(const ImageBuffer& src, const std::vector<uint8_t>& 
     const ImageBuffer sums = filter_ex(src, coefficients, 0, IVE_IMAGE_TYPE_U16C1);
     ImageBuffer output = threshold_u16(sums, dilate_op ? 0 : active * 255 - 1, 65535,
                                        IVE_THRESH_U16_MODE_U16_TO_U8_MIN_MID_MAX, 0, 255, 255);
+    visiong::bufstate::prepare_cpu_write(output, visiong::bufstate::AccessIntent::ReadModifyWrite);
     auto* pixels = static_cast<unsigned char*>(output.get_data());
     // Define outside-image pixels as zero, independently of the filter's edge extension.
     // 图外像素定义为零，边缘结果不依赖滤波器的边界扩展规则。
@@ -860,6 +957,7 @@ ImageBuffer IVE::morphology(const ImageBuffer& src, const std::vector<uint8_t>& 
             pixels[static_cast<size_t>(y) * output.w_stride + x] = result ? 255 : 0;
         }
     }
+    visiong::bufstate::mark_cpu_write(output);
     return output;
 }
 
@@ -867,7 +965,7 @@ ImageBuffer IVE::ordered_stat_filter(const ImageBuffer& src, IVE_ORD_STAT_FILTER
     std::lock_guard<std::mutex> lock(m_mutex);
     ensure_buffers(src.width, src.height);
     if (src.format != visiong::kGray8Format) throw std::invalid_argument("ordered_stat_filter requires a GRAY8 input.");
-    copy_to_ive_buffer(src, m_img_u8c1_in1.get());
+    auto gray1 = gray_input(src);
     IVE_ORD_STAT_FILTER_CTRL_S ctrl{};
     // The runtime register encoding is MIN=0, MEDIAN=1, MAX=2. / 运行库寄存器编码为最小值 0、中值 1、最大值 2。
     switch (mode) {
@@ -876,11 +974,12 @@ ImageBuffer IVE::ordered_stat_filter(const ImageBuffer& src, IVE_ORD_STAT_FILTER
         case IVE_ORD_STAT_FILTER_MODE_MIN: ctrl.enMode = static_cast<IVE_ORD_STAT_FILTER_MODE_E>(0); break;
         default: throw std::invalid_argument("Invalid order statistic filter mode.");
     }
+    auto gray_out = gray_output();
     IVE_HANDLE handle;
-    if (RK_MPI_IVE_OrdStatFilter(&handle, m_img_u8c1_in1.get(), m_img_u8c1_out1.get(), &ctrl, RK_TRUE) != RK_SUCCESS) {
+    if (RK_MPI_IVE_OrdStatFilter(&handle, &gray1, &gray_out.image, &ctrl, RK_TRUE) != RK_SUCCESS) {
         throw std::runtime_error("RK_MPI_IVE_OrdStatFilter failed.");
     }
-    return copy_from_ive_buffer(m_img_u8c1_out1.get(), m_width, m_height);
+    return finish_gray(gray_out);
 }
 
 ImageBuffer IVE::logic_op(const ImageBuffer& src1, const ImageBuffer& src2, IVE_LOGICOP_MODE_E op) {
@@ -888,18 +987,19 @@ ImageBuffer IVE::logic_op(const ImageBuffer& src1, const ImageBuffer& src2, IVE_
     ensure_buffers(src1.width, src1.height);
     if (src1.width != src2.width || src1.height != src2.height) throw std::invalid_argument("logic_op requires images of the same size.");
     if (src1.format != visiong::kGray8Format || src2.format != visiong::kGray8Format) throw std::invalid_argument("logic_op requires GRAY8 inputs.");
-    copy_to_ive_buffer(src1, m_img_u8c1_in1.get());
-    copy_to_ive_buffer(src2, m_img_u8c1_in2.get());
+    auto gray1 = gray_input(src1);
+    auto gray2 = gray_input(src2, Slot::In2);
+    auto gray_out = gray_output();
     IVE_HANDLE handle;
     RK_S32 ret;
     switch(op) {
-        case IVE_LOGICOP_MODE_AND: ret = RK_MPI_IVE_And(&handle, m_img_u8c1_in1.get(), m_img_u8c1_in2.get(), m_img_u8c1_out1.get(), RK_TRUE); break;
-        case IVE_LOGICOP_MODE_OR:  ret = RK_MPI_IVE_Or(&handle, m_img_u8c1_in1.get(), m_img_u8c1_in2.get(), m_img_u8c1_out1.get(), RK_TRUE); break;
-        case IVE_LOGICOP_MODE_XOR: ret = RK_MPI_IVE_Xor(&handle, m_img_u8c1_in1.get(), m_img_u8c1_in2.get(), m_img_u8c1_out1.get(), RK_TRUE); break;
+        case IVE_LOGICOP_MODE_AND: ret = RK_MPI_IVE_And(&handle, &gray1, &gray2, &gray_out.image, RK_TRUE); break;
+        case IVE_LOGICOP_MODE_OR:  ret = RK_MPI_IVE_Or(&handle, &gray1, &gray2, &gray_out.image, RK_TRUE); break;
+        case IVE_LOGICOP_MODE_XOR: ret = RK_MPI_IVE_Xor(&handle, &gray1, &gray2, &gray_out.image, RK_TRUE); break;
         default: throw std::invalid_argument("Unsupported logic operation.");
     }
     if (ret != RK_SUCCESS) throw std::runtime_error("Logical operation failed.");
-    return copy_from_ive_buffer(m_img_u8c1_out1.get(), m_width, m_height);
+    return finish_gray(gray_out);
 }
 
 ImageBuffer IVE::add(const ImageBuffer& src1, const ImageBuffer& src2) {
@@ -912,17 +1012,18 @@ ImageBuffer IVE::sub(const ImageBuffer& src1, const ImageBuffer& src2, IVE_SUB_M
     std::lock_guard<std::mutex> lock(m_mutex);
     ensure_buffers(src1.width, src1.height);
     if (src1.width != src2.width || src1.height != src2.height) throw std::invalid_argument("sub requires images of the same size.");
-    copy_to_ive_buffer(src1, m_img_u8c1_in1.get());
-    copy_to_ive_buffer(src2, m_img_u8c1_in2.get());
+    auto gray1 = gray_input(src1);
+    auto gray2 = gray_input(src2, Slot::In2);
 
     IVE_SUB_CTRL_S ctrl;
     memset(&ctrl, 0, sizeof(ctrl));
     ctrl.enMode = mode;
+    auto gray_out = gray_output();
     IVE_HANDLE handle;
-    if (RK_MPI_IVE_Sub(&handle, m_img_u8c1_in1.get(), m_img_u8c1_in2.get(), m_img_u8c1_out1.get(), &ctrl, RK_TRUE) != RK_SUCCESS) {
+    if (RK_MPI_IVE_Sub(&handle, &gray1, &gray2, &gray_out.image, &ctrl, RK_TRUE) != RK_SUCCESS) {
         throw std::runtime_error("RK_MPI_IVE_Sub failed.");
     }
-    return copy_from_ive_buffer(m_img_u8c1_out1.get(), m_width, m_height);
+    return finish_gray(gray_out);
 }
 
 ImageBuffer IVE::threshold(const ImageBuffer& src, uint8_t low_thresh, uint8_t high_thresh, IVE_THRESH_MODE_E mode) {
@@ -951,17 +1052,17 @@ ImageBuffer IVE::cast_16bit_to_8bit(const ImageBuffer& src, IVE_16BIT_TO_8BIT_MO
     // The SDK fixes the cast input to U16. Rebase signed values before hardware scaling.
     // SDK 将转换输入固定为 U16，先调整有符号数值，再交给硬件完成缩放。
     if (unsigned_input) {
-        copy_to_ive_buffer(src, m_img_u16c1_in1.get());
+        copy_to_ive_buffer(src, scratch(Slot::U16));
     } else {
         visiong::bufstate::prepare_cpu_read(src);
-        auto* target = reinterpret_cast<RK_U16*>(m_img_u16c1_in1->au64VirAddr[0]);
+        auto* target = reinterpret_cast<RK_U16*>(scratch(Slot::U16)->au64VirAddr[0]);
         mmz_flush_start(target);
         const bool absolute = mode == IVE_16BIT_TO_8BIT_MODE_S16_TO_U8_ABS;
         const int offset = signed_output ? 16384 : 508;
         const int limit = absolute ? 32768 : (signed_output ? 32640 : 1020);
         for (int y = 0; y < src.height; ++y) {
             const auto* source = static_cast<const int16_t*>(src.get_data()) + static_cast<size_t>(y) * src.w_stride;
-            auto* row = target + static_cast<size_t>(y) * m_img_u16c1_in1->au32Stride[0];
+            auto* row = target + static_cast<size_t>(y) * scratch(Slot::U16)->au32Stride[0];
             int x = 0;
 #if defined(__ARM_NEON)
             for (; x + 8 <= src.width; x += 8) {
@@ -993,13 +1094,13 @@ ImageBuffer IVE::cast_16bit_to_8bit(const ImageBuffer& src, IVE_16BIT_TO_8BIT_MO
     control.u8Numerator = 1;
     control.u16Denominator = signed_output ? 128 : 4;
     IVE_HANDLE handle{};
-    IVE_IMAGE_S cast_source = *m_img_u16c1_in1;
+    IVE_IMAGE_S cast_source = *scratch(Slot::U16);
     // Cast HAL adds width to this field to obtain byte stride. / Cast HAL 将宽度加到此字段以获得字节步长。
-    cast_source.au32Stride[0] = 2 * m_img_u16c1_in1->au32Stride[0] - cast_source.u32Width;
-    if (RK_MPI_IVE_16BitTo8Bit(&handle, &cast_source, m_img_u8c1_out1.get(), &control, RK_TRUE) != RK_SUCCESS) {
+    cast_source.au32Stride[0] = 2 * scratch(Slot::U16)->au32Stride[0] - cast_source.u32Width;
+    if (RK_MPI_IVE_16BitTo8Bit(&handle, &cast_source, scratch(Slot::Out1), &control, RK_TRUE) != RK_SUCCESS) {
         throw std::runtime_error("RK_MPI_IVE_16BitTo8Bit failed.");
     }
-    ImageBuffer output = copy_from_ive_buffer(m_img_u8c1_out1.get(), m_width, m_height);
+    ImageBuffer output = copy_from_ive_buffer(scratch(Slot::Out1), m_width, m_height);
     if (signed_output) {
         auto* bytes = static_cast<unsigned char*>(output.get_data());
         size_t index = 0;
@@ -1018,16 +1119,17 @@ std::vector<uint32_t> IVE::hist(const ImageBuffer& src) {
     std::lock_guard<std::mutex> lock(m_mutex);
     ensure_buffers(src.width, src.height);
     if (src.format != visiong::kGray8Format) throw std::invalid_argument("hist requires a GRAY8 input.");
-    copy_to_ive_buffer(src, m_img_u8c1_in1.get());
-    if (m_mem_info->u32Size < IVE_HIST_NUM * sizeof(RK_U32)) throw std::runtime_error("Pre-allocated memory is too small for histogram.");
+    auto gray1 = gray_input(src);
+    auto* aux = workspace(IVE_HIST_NUM * sizeof(RK_U32));
+    if (aux->u32Size < IVE_HIST_NUM * sizeof(RK_U32)) throw std::runtime_error("Pre-allocated memory is too small for histogram.");
     IVE_HANDLE handle;
-    if (RK_MPI_IVE_Hist(&handle, m_img_u8c1_in1.get(), m_mem_info.get(), RK_TRUE) != RK_SUCCESS) {
+    if (RK_MPI_IVE_Hist(&handle, &gray1, aux, RK_TRUE) != RK_SUCCESS) {
         throw std::runtime_error("RK_MPI_IVE_Hist failed.");
     }
-    mmz_flush_start((void*)m_mem_info->u64VirAddr);
+    mmz_flush_start((void*)aux->u64VirAddr);
     std::vector<uint32_t> hist_data(IVE_HIST_NUM);
-    memcpy(hist_data.data(), (void*)m_mem_info->u64VirAddr, IVE_HIST_NUM * sizeof(RK_U32));
-    mmz_flush_end((void*)m_mem_info->u64VirAddr);
+    memcpy(hist_data.data(), (void*)aux->u64VirAddr, IVE_HIST_NUM * sizeof(RK_U32));
+    mmz_flush_end((void*)aux->u64VirAddr);
     return hist_data;
 }
 
@@ -1035,7 +1137,7 @@ ImageBuffer IVE::equalize_hist(const ImageBuffer& src) {
     std::lock_guard<std::mutex> lock(m_mutex);
     ensure_buffers(src.width, src.height);
     if (src.format != visiong::kGray8Format) throw std::invalid_argument("equalize_hist requires a GRAY8 input.");
-    copy_to_ive_buffer(src, m_img_u8c1_in1.get());
+    auto gray1 = gray_input(src);
     
     IVE_EQHIST_CTRL_S ctrl; 
     memset(&ctrl, 0, sizeof(ctrl));
@@ -1043,23 +1145,25 @@ ImageBuffer IVE::equalize_hist(const ImageBuffer& src) {
     // IVE_EQUALIZE_MODE_EQHIST (0x2): perform histogram equalization.
     ctrl.enMode = IVE_EQUALIZE_MODE_EQHIST;
     
+    auto gray_out = gray_output();
     IVE_HANDLE handle;
-    if (RK_MPI_IVE_EqualizeHist(&handle, m_img_u8c1_in1.get(), m_img_u8c1_out1.get(), &ctrl, RK_TRUE) != RK_SUCCESS) {
+    if (RK_MPI_IVE_EqualizeHist(&handle, &gray1, &gray_out.image, &ctrl, RK_TRUE) != RK_SUCCESS) {
         throw std::runtime_error("RK_MPI_IVE_EqualizeHist failed.");
     }
-    return copy_from_ive_buffer(m_img_u8c1_out1.get(), m_width, m_height);
+    return finish_gray(gray_out);
 }
 
 ImageBuffer IVE::integral(const ImageBuffer& src, IVE_INTEG_OUT_CTRL_E mode) {
     std::lock_guard<std::mutex> lock(m_mutex);
     ensure_buffers(src.width, src.height);
     if (src.format != visiong::kGray8Format) throw std::invalid_argument("integral requires a GRAY8 input.");
-    copy_to_ive_buffer(src, m_img_u8c1_in1.get());
-    IVE_INTEG_CTRL_S ctrl; memset(&ctrl, 0, sizeof(ctrl)); ctrl.enOutCtrl = mode; ctrl.stMem = *m_mem_info.get();
+    auto gray1 = gray_input(src);
+    auto* aux = workspace();
+    IVE_INTEG_CTRL_S ctrl; memset(&ctrl, 0, sizeof(ctrl)); ctrl.enOutCtrl = mode; ctrl.stMem = *aux;
     if (mode != IVE_INTEG_OUT_CTRL_SUM && mode != IVE_INTEG_OUT_CTRL_SQSUM && mode != IVE_INTEG_OUT_CTRL_COMBINE) {
         throw std::invalid_argument("Invalid integral output mode.");
     }
-    IVE_IMAGE_S output = *m_img_u64c1_out1;
+    IVE_IMAGE_S output = *scratch(Slot::U64);
     if (mode == IVE_INTEG_OUT_CTRL_SUM) output.enType = IVE_IMAGE_TYPE_U32C1;
     IVE_IMAGE_S hardware_output = output;
     const RK_U32 item_size = mode == IVE_INTEG_OUT_CTRL_SUM ? 4 : 8;
@@ -1067,12 +1171,12 @@ ImageBuffer IVE::integral(const ImageBuffer& src, IVE_INTEG_OUT_CTRL_E mode) {
     // 积分 HAL 通过加上 (item_size-1)*width 换算步长，未直接乘像素步长。
     hardware_output.au32Stride[0] = item_size * output.au32Stride[0] - (item_size - 1) * output.u32Width;
     IVE_HANDLE handle;
-    if (RK_MPI_IVE_Integ(&handle, m_img_u8c1_in1.get(), &hardware_output, &ctrl, RK_TRUE) != RK_SUCCESS) {
+    if (RK_MPI_IVE_Integ(&handle, &gray1, &hardware_output, &ctrl, RK_TRUE) != RK_SUCCESS) {
         throw std::runtime_error("RK_MPI_IVE_Integ failed.");
     }
     // SUM is produced as U32; keep the public U64 result format. / SUM 硬件输出为 U32，对外保持 U64 结果格式。
     if (mode == IVE_INTEG_OUT_CTRL_SUM) return widen_ive_image<RK_U32, RK_U64>(output, visiong::kU64C1Format);
-    return copy_from_ive_buffer(m_img_u64c1_out1.get(), m_width, m_height);
+    return copy_from_ive_buffer(scratch(Slot::U64), m_width, m_height);
 }
 
 std::vector<Blob> IVE::ccl(const ImageBuffer& src, int min_area) {
@@ -1086,7 +1190,7 @@ std::vector<Blob> IVE::ccl_config(const ImageBuffer& src, int min_area, IVE_CCL_
     std::lock_guard<std::mutex> lock(m_mutex);
     ensure_buffers(src.width, src.height);
     if (src.format != visiong::kGray8Format) throw std::invalid_argument("ccl requires a GRAY8 (binarized) input.");
-    copy_to_ive_buffer(src, m_img_u8c1_out1.get()); 
+    copy_to_ive_buffer(src, scratch(Slot::Out1));
     IVE_MEM_INFO_S blob_memory{};
     if (create_mem_info(&blob_memory, sizeof(IVE_CCBLOB_S)) != RK_SUCCESS) throw std::runtime_error("Failed to allocate CCL output memory.");
     IveMmzGuard blob_guard;
@@ -1099,9 +1203,10 @@ std::vector<Blob> IVE::ccl_config(const ImageBuffer& src, int min_area, IVE_CCL_
     ctrl.enMode = mode;
     ctrl.u16InitAreaThr = init_area_threshold;
     ctrl.u16Step = step;
-    ctrl.stMem = *m_mem_info;
+    auto* aux = workspace();
+    ctrl.stMem = *aux;
     IVE_HANDLE handle;
-    if (RK_MPI_IVE_CCL(&handle, m_img_u8c1_out1.get(), &blob_memory, &ctrl, RK_TRUE) != RK_SUCCESS) {
+    if (RK_MPI_IVE_CCL(&handle, scratch(Slot::Out1), &blob_memory, &ctrl, RK_TRUE) != RK_SUCCESS) {
         throw std::runtime_error("RK_MPI_IVE_CCL failed.");
     }
     if (mmz_flush_start(blob_address) != RK_SUCCESS) throw std::runtime_error("Failed to read CCL output memory.");
@@ -1133,7 +1238,8 @@ double IVE::ncc(const ImageBuffer& src1, const ImageBuffer& src2) {
     return denominator > 0.0 ? static_cast<double>(std::get<0>(aggregates)) / denominator : 0.0;
 }
 
-ImageBuffer IVE::csc(const ImageBuffer& src, IVE_CSC_MODE_E mode, bool input_full_range) {
+ImageBuffer IVE::csc(const ImageBuffer& src, IVE_CSC_MODE_E mode, std::optional<bool> input_range) {
+    const bool input_full_range = input_range.value_or(src.full_range_yuv());
     std::unique_lock<std::mutex> lock(m_mutex);
 
     const CscModeTraits traits = get_csc_mode_traits(mode);
@@ -1191,7 +1297,10 @@ ImageBuffer IVE::csc(const ImageBuffer& src, IVE_CSC_MODE_E mode, bool input_ful
                                                input_full_range, bgr_order, vu_order);
         const PIXEL_FORMAT_E format = traits.yuv_output ? RK_FMT_YUV420SP :
             (traits.hsv_output ? visiong::kHsv888Format : RK_FMT_RGB888);
-        return ImageBuffer(w, h, format, std::move(output));
+        ImageBuffer result(w, h, format, std::move(output));
+        if (traits.yuv_output)
+            result.set_yuv_full_range(mode == IVE_CSC_MODE_FULL_BT601_RGB2YUV || mode == IVE_CSC_MODE_FULL_BT709_RGB2YUV);
+        return result;
     }
 
     IVE_SRC_IMAGE_S src_ive;
@@ -1202,33 +1311,51 @@ ImageBuffer IVE::csc(const ImageBuffer& src, IVE_CSC_MODE_E mode, bool input_ful
     src_ive.au32Stride[0] = stride;
 
     const RK_U32 src_size = traits.yuv_input ? stride * h * 3 / 2 : stride * h * 3;
-    if (!g_csc_mmz_cache.src.ensure_size(src_size)) {
-        throw std::runtime_error("IVE CSC: failed to allocate source memory.");
+    // RK CSC expects VU and packed BGR. An NV12 frame still needs the
+    // chroma swap, and full-range YUV still requires range normalization.
+    const bool native = src.format == RK_FMT_YUV420SP_VU || src.format == RK_FMT_BGR888;
+    bool direct_input = m_use_dma && native && src.h_stride == h && describe_dma(src, src_ive, src_type, src_size);
+    if (direct_input) {
+        visiong::bufstate::prepare_device_read(src, visiong::bufstate::BufferOwner::IVE);
+        if (input_full_range) {
+            direct_input = normalize_nv21(src_ive, src_size);
+            if (direct_input) ++m_stats.csc_range_mapped;
+        }
     }
-    src_ive.au64PhyAddr[0] = g_csc_mmz_cache.src.phy;
-    src_ive.au64VirAddr[0] = g_csc_mmz_cache.src.vir;
-
-    if (traits.yuv_input) {
-        bind_yuv420sp_second_plane(&src_ive, stride, h);
-    }
-
-    const unsigned char* src_data = static_cast<const unsigned char*>(src_ptr->get_data());
-    visiong::bufstate::prepare_cpu_read(*src_ptr);
-    mmz_flush_start(reinterpret_cast<void*>(src_ive.au64VirAddr[0]));
-    if (traits.yuv_input) {
-        const int y_src_stride = src_ptr->w_stride;
-        const size_t y_plane_size = static_cast<size_t>(y_src_stride) * src_ptr->h_stride;
-        copy_image_rows(src_ive.au64VirAddr[0], stride, src_data, y_src_stride, h, w, false, false,
-                input_full_range ? 219 : 0);
-        copy_image_rows(src_ive.au64VirAddr[1], stride, src_data + y_plane_size, y_src_stride, h / 2, w,
-                false, src_ptr->format == RK_FMT_YUV420SP, input_full_range ? 224 : 0);
+    if (direct_input) {
+        ++m_stats.csc_inputs_dma;
     } else {
-        const int src_row_bytes = src_ptr->w_stride * 3;
-        const int dst_row_bytes = stride * 3;
-        copy_image_rows(src_ive.au64VirAddr[0], dst_row_bytes, src_data, src_row_bytes, h, w * 3,
-                src_ptr->format == RK_FMT_RGB888);
+        if (!g_csc_mmz_cache.src.ensure_size(src_size)) {
+            throw std::runtime_error("IVE CSC: failed to allocate source memory.");
+        }
+        src_ive.au64PhyAddr[0] = g_csc_mmz_cache.src.phy;
+        src_ive.au64VirAddr[0] = g_csc_mmz_cache.src.vir;
+
+        if (traits.yuv_input) {
+            bind_yuv420sp_second_plane(&src_ive, stride, h);
+        }
+
+        const unsigned char* src_data = static_cast<const unsigned char*>(src_ptr->get_data());
+        visiong::bufstate::prepare_cpu_read(*src_ptr);
+        if (mmz_flush_start(reinterpret_cast<void*>(src_ive.au64VirAddr[0])) != RK_SUCCESS)
+            throw std::runtime_error("IVE CSC: failed to map source");
+        if (traits.yuv_input) {
+            const int y_src_stride = src_ptr->w_stride;
+            const size_t y_plane_size = static_cast<size_t>(y_src_stride) * src_ptr->h_stride;
+            copy_image_rows(src_ive.au64VirAddr[0], stride, src_data, y_src_stride, h, w, false, false,
+                    input_full_range ? 219 : 0);
+            copy_image_rows(src_ive.au64VirAddr[1], stride, src_data + y_plane_size, y_src_stride, h / 2, w,
+                    false, src_ptr->format == RK_FMT_YUV420SP, input_full_range ? 224 : 0);
+        } else {
+            const int src_row_bytes = src_ptr->w_stride * 3;
+            const int dst_row_bytes = stride * 3;
+            copy_image_rows(src_ive.au64VirAddr[0], dst_row_bytes, src_data, src_row_bytes, h, w * 3,
+                    src_ptr->format == RK_FMT_RGB888);
+        }
+        if (mmz_flush_end(reinterpret_cast<void*>(src_ive.au64VirAddr[0])) != RK_SUCCESS)
+            throw std::runtime_error("IVE CSC: failed to flush source");
+        ++m_stats.csc_inputs_copied;
     }
-    mmz_flush_end(reinterpret_cast<void*>(src_ive.au64VirAddr[0]));
 
     IVE_DST_IMAGE_S dst_ive;
     std::memset(&dst_ive, 0, sizeof(dst_ive));
@@ -1238,14 +1365,31 @@ ImageBuffer IVE::csc(const ImageBuffer& src, IVE_CSC_MODE_E mode, bool input_ful
     dst_ive.au32Stride[0] = stride;
 
     const RK_U32 dst_size = traits.yuv_output ? stride * h * 3 / 2 : stride * h * 3;
-    if (!g_csc_mmz_cache.dst.ensure_size(dst_size)) {
-        throw std::runtime_error("IVE CSC: failed to allocate destination memory.");
+    // HSV has the public channel order already. Retain at most one output
+    // per worker and never recycle it while a client or a NumPy view owns it.
+    auto& hsv = g_csc_mmz_cache.hsv;
+    bool direct_output = false;
+    if (m_use_dma && traits.hsv_output && (!hsv.is_valid() || hsv.m_mb_blk_handle_sptr.use_count() == 1)) {
+        if (hsv.width != w || hsv.height != h) {
+            hsv = {};
+            hsv = ImageBuffer::allocate_dma(w, h, visiong::kHsv888Format, true);
+        }
+        direct_output = describe_dma(hsv, dst_ive, dst_type, dst_size);
+        if (direct_output)
+            visiong::bufstate::prepare_device_write(hsv, visiong::bufstate::BufferOwner::IVE);
+        else
+            hsv = {};
     }
-    dst_ive.au64PhyAddr[0] = g_csc_mmz_cache.dst.phy;
-    dst_ive.au64VirAddr[0] = g_csc_mmz_cache.dst.vir;
+    if (!direct_output) {
+        if (!g_csc_mmz_cache.dst.ensure_size(dst_size)) {
+            throw std::runtime_error("IVE CSC: failed to allocate destination memory.");
+        }
+        dst_ive.au64PhyAddr[0] = g_csc_mmz_cache.dst.phy;
+        dst_ive.au64VirAddr[0] = g_csc_mmz_cache.dst.vir;
 
-    if (traits.yuv_output) {
-        bind_yuv420sp_second_plane(&dst_ive, stride, h);
+        if (traits.yuv_output) {
+            bind_yuv420sp_second_plane(&dst_ive, stride, h);
+        }
     }
 
     IVE_CSC_CTRL_S ctrl;
@@ -1257,7 +1401,14 @@ ImageBuffer IVE::csc(const ImageBuffer& src, IVE_CSC_MODE_E mode, bool input_ful
         throw std::runtime_error("RK_MPI_IVE_CSC failed.");
     }
 
-    mmz_flush_start(reinterpret_cast<void*>(dst_ive.au64VirAddr[0]));
+    if (direct_output) {
+        visiong::bufstate::mark_device_write(hsv, visiong::bufstate::BufferOwner::IVE);
+        ++m_stats.csc_outputs_dma;
+        return hsv;
+    }
+    ++m_stats.csc_outputs_copied;
+    if (mmz_flush_start(reinterpret_cast<void*>(dst_ive.au64VirAddr[0])) != RK_SUCCESS)
+        throw std::runtime_error("IVE CSC: failed to map output");
 
     const PIXEL_FORMAT_E out_format = traits.yuv_output ? RK_FMT_YUV420SP :
             (traits.hsv_output ? visiong::kHsv888Format : RK_FMT_RGB888);
@@ -1273,13 +1424,18 @@ ImageBuffer IVE::csc(const ImageBuffer& src, IVE_CSC_MODE_E mode, bool input_ful
                 reinterpret_cast<const unsigned char*>(dst_ive.au64VirAddr[0]), stride * 3, h, w * 3, !traits.hsv_output);
     }
 
-    mmz_flush_end(reinterpret_cast<void*>(dst_ive.au64VirAddr[0]));
+    if (mmz_flush_end(reinterpret_cast<void*>(dst_ive.au64VirAddr[0])) != RK_SUCCESS)
+        throw std::runtime_error("IVE CSC: failed to unmap output");
 
-    return ImageBuffer(w, h, out_format, std::move(out_data));
+    ImageBuffer result(w, h, out_format, std::move(out_data));
+    if (traits.yuv_output)
+        result.set_yuv_full_range(mode == IVE_CSC_MODE_FULL_BT601_RGB2YUV || mode == IVE_CSC_MODE_FULL_BT709_RGB2YUV);
+    return result;
 }
 
 // Convenience wrappers around CSC modes. / 围绕 CSC 模式的便捷封装。
-ImageBuffer IVE::yuv_to_rgb(const ImageBuffer& src, bool full_range, bool input_full_range) {
+ImageBuffer IVE::yuv_to_rgb(const ImageBuffer& src, bool full_range, std::optional<bool> input_range) {
+    const bool input_full_range = input_range.value_or(src.full_range_yuv());
     return convert_from_yuv420sp(
         *this,
         src,
@@ -1289,7 +1445,8 @@ ImageBuffer IVE::yuv_to_rgb(const ImageBuffer& src, bool full_range, bool input_
         "yuv_to_rgb", input_full_range);
 }
 
-ImageBuffer IVE::yuv_to_hsv(const ImageBuffer& src, bool full_range, bool input_full_range) {
+ImageBuffer IVE::yuv_to_hsv(const ImageBuffer& src, bool full_range, std::optional<bool> input_range) {
+    const bool input_full_range = input_range.value_or(src.full_range_yuv());
     return convert_from_yuv420sp(
         *this,
         src,
@@ -1329,18 +1486,19 @@ ImageBuffer IVE::cast_8bit_to_8bit(const ImageBuffer& src, int8_t bias, uint8_t 
     std::lock_guard<std::mutex> lock(m_mutex);
     ensure_buffers(src.width, src.height);
     if (src.format != visiong::kGray8Format) throw std::invalid_argument("cast_8bit_to_8bit requires a GRAY8 input.");
-    copy_to_ive_buffer(src, m_img_u8c1_in1.get());
+    auto gray1 = gray_input(src);
     IVE_8BIT_TO_8BIT_CTRL_S ctrl;
     memset(&ctrl, 0, sizeof(ctrl));
     ctrl.enMode = IVE_8BIT_TO_8BIT_MODE_U8_TO_U8;
     ctrl.s8Bias = bias;
     ctrl.u8Numerator = numerator;
     ctrl.u8Denominator = denominator;
+    auto gray_out = gray_output();
     IVE_HANDLE handle;
-    if (RK_MPI_IVE_8BitTo8Bit(&handle, m_img_u8c1_in1.get(), m_img_u8c1_out1.get(), &ctrl, RK_TRUE) != RK_SUCCESS) {
+    if (RK_MPI_IVE_8BitTo8Bit(&handle, &gray1, &gray_out.image, &ctrl, RK_TRUE) != RK_SUCCESS) {
         throw std::runtime_error("RK_MPI_IVE_8BitTo8Bit failed.");
     }
-    return copy_from_ive_buffer(m_img_u8c1_out1.get(), m_width, m_height);
+    return finish_gray(gray_out);
 }
 
 ImageBuffer IVE::map(const ImageBuffer& src, const std::vector<uint8_t>& lut) {
@@ -1348,15 +1506,16 @@ ImageBuffer IVE::map(const ImageBuffer& src, const std::vector<uint8_t>& lut) {
     ensure_buffers(src.width, src.height);
     if (src.format != visiong::kGray8Format) throw std::invalid_argument("map requires a GRAY8 input.");
     if (lut.size() != 256) throw std::invalid_argument("map requires a LUT with 256 elements.");
-    copy_to_ive_buffer(src, m_img_u8c1_in1.get());
+    auto gray1 = gray_input(src);
     
     // Reuse pre-allocated memory for LUT upload to avoid per-call allocation churn. / 复用预分配内存来上传 LUT，避免每次调用都发生分配抖动。
-    if (m_mem_info->u32Size < 256) throw std::runtime_error("Pre-allocated memory is too small for LUT.");
+    auto* aux = workspace(256);
+    if (aux->u32Size < 256) throw std::runtime_error("Pre-allocated memory is too small for LUT.");
     
     // Alias the first 256 bytes as LUT table storage. / 将前 256 字节别名为 LUT 表存储区。
     IVE_MEM_INFO_S stMap;
-    stMap.u64PhyAddr = m_mem_info->u64PhyAddr;
-    stMap.u64VirAddr = m_mem_info->u64VirAddr;
+    stMap.u64PhyAddr = aux->u64PhyAddr;
+    stMap.u64VirAddr = aux->u64VirAddr;
     stMap.u32Size = 256;
     
     mmz_flush_start(reinterpret_cast<void*>(stMap.u64VirAddr));
@@ -1369,9 +1528,10 @@ ImageBuffer IVE::map(const ImageBuffer& src, const std::vector<uint8_t>& lut) {
     memset(&ctrl, 0, sizeof(ctrl)); 
     ctrl.enMode = IVE_MAP_MODE_U8;
     
+    auto gray_out = gray_output();
     IVE_HANDLE handle;
-    if (RK_MPI_IVE_Map(&handle, m_img_u8c1_in1.get(), &stMap, m_img_u8c1_out1.get(), &ctrl, RK_TRUE) != RK_SUCCESS)
+    if (RK_MPI_IVE_Map(&handle, &gray1, &stMap, &gray_out.image, &ctrl, RK_TRUE) != RK_SUCCESS)
         throw std::runtime_error("RK_MPI_IVE_Map failed.");
-    return copy_from_ive_buffer(m_img_u8c1_out1.get(), m_width, m_height);
+    return finish_gray(gray_out);
 }
 

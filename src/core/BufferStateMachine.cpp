@@ -661,6 +661,7 @@ void mark_cpu_write(const DmaBufferView& view, BufferOwner owner) {
 }
 
 void mark_cpu_write(const ImageBuffer& image, BufferOwner owner) {
+    image.invalidate_conversions();
     mark_cpu_write_impl(make_dma_view(image), owner);
 }
 
@@ -697,6 +698,7 @@ void mark_device_write(const DmaBufferView& view, BufferOwner producer, bool fen
 }
 
 void mark_device_write(const ImageBuffer& image, BufferOwner producer, bool fence_pending, int fence_fd) {
+    image.invalidate_conversions();
     mark_device_write_impl(make_dma_view(image), producer, fence_pending, fence_fd);
 }
 

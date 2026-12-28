@@ -21,7 +21,7 @@
 - `src/npu/internal/tracking/` groups tracker internals under the shared tracking namespace instead of a one-off module folder.
 - `src/npu/internal/models/` keeps model-specific internal headers.
 - `src/{common,core,modules,python}/internal/` keeps project helper headers and internal-only sources out of the public include tree.
-- GUIManager stays split between constructor/impl setup (src/modules/GUIManager.cpp), canonical API forwarding (src/modules/GUIManagerApi.cpp), low-level bridge helpers (src/modules/GUIManagerBridge.cpp), compatibility wrappers (src/modules/GUIManagerCompat.cpp), and internal touch/render/widget support under src/modules/internal/.
+- TouchGUI owns one page per frame. Keep gestures, layout and rasterization in separate internal modules. Font baking is also used by ImageBuffer.
 - `src/common/internal/dma_alloc.*` and `src/modules/internal/ive_memory.*` are project-owned replacements for earlier SDK-derived helper implementations.
 - `include/visiong/common/vision_types.h` keeps reusable public result/value types out of heavyweight container headers.
 - Release dependency staging writes SDK headers to `_stage/vendor/rockchip/include`, `_stage/vendor/librga/include`, `_stage/vendor/ive/include`, and `_stage/vendor/rknpu2/include`.

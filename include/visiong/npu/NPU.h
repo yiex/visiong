@@ -2,12 +2,26 @@
 #ifndef VISIONG_NPU_NPU_H
 #define VISIONG_NPU_NPU_H
 
+#include <cstddef>
 #include <string>
 #include <vector>
 #include <memory>
 #include <mutex>
 #include <tuple>
 struct rknn_app_context_t;
+struct NPUPreprocessState;
+
+struct NPUPreprocessInfo {
+    std::tuple<int, int, int, int> roi{};
+    std::tuple<int, int, int, int> destination{};
+    float scale = 0;
+    int rga_ops = 0;
+    bool uploaded = false;
+    bool padding_fill = false;
+    bool separate_conversion = false;
+    bool native_split = false;
+    float prepare_ms = 0, run_ms = 0, decode_ms = 0;
+};
 
 class ImageBuffer;
 class RgaDmaBuffer;
@@ -29,14 +43,24 @@ enum class ModelType {
     YOLO26
 };
 
+struct SegmentMask;
+
 struct Detection {
+    using Color = std::tuple<unsigned char, unsigned char, unsigned char>;
     std::tuple<int, int, int, int> box;
     float score;  // confidence in [0, 1], normalized from model output
     int class_id;
     std::string label;
     std::vector<std::tuple<float, float>> landmarks;  // RetinaFace only: 5 points (left_eye, right_eye, nose, left_mouth, right_mouth); empty for others
     std::vector<std::tuple<float, float, float>> keypoints; // YOLO11-pose only: (x, y, score)
-    std::vector<std::tuple<float, float>> mask_points; // YOLO11-seg only: contour points
+    std::vector<std::tuple<float, float>> mask_points; // YOLO11-seg only: simplified exterior contour
+    std::shared_ptr<const SegmentMask> mask; // compact box-local runs, independent of the model
+    static void draw_all(ImageBuffer& image, const std::vector<Detection>& objects);
+    size_t mask_area() const noexcept;
+    void copy_mask(unsigned char* data, size_t bytes) const;
+    void draw(ImageBuffer& image, Color color = {46, 220, 168}, float alpha = 0.42f,
+              float keypoint_threshold = 0.5f, bool show_box = true, bool show_label = true,
+              int thickness = 2) const;
 };
 
 struct LineSegment {
@@ -84,10 +108,16 @@ public:
     bool is_initialized() const;
     int get_model_width() const;
     int get_model_height() const;
+    NPUPreprocessInfo preprocess_info() const;
     int model_width() const { return get_model_width(); }
     int model_height() const { return get_model_height(); }
 
 private:
+    friend class NPUPipeline;
+    std::vector<Detection> inference_impl(const ImageBuffer& image,
+                                           const std::tuple<int, int, int, int>& roi,
+                                           const std::string& model_format,
+                                           ImageBuffer* release_after_prepare);
     int initialize_runtime(bool print_log = true);
     void release_runtime();
     bool try_recover_runtime(const char* reason);
@@ -104,9 +134,9 @@ private:
     Yolo26PostProcessCtx* m_yolo26_post_ctx = nullptr;
     Yolo11SegPostProcessCtx* m_yolo11_seg_post_ctx = nullptr;
     Yolo11PosePostProcessCtx* m_yolo11_pose_post_ctx = nullptr;
-    std::unique_ptr<RgaDmaBuffer> m_cached_infer_roi_dma;
+    std::unique_ptr<NPUPreprocessState> m_preprocess;
     std::unique_ptr<RgaDmaBuffer> m_cached_infer_cvt_dma;
-    int m_cached_direct_yuv_to_rgb_letterbox = -1;
+    int m_reserved = 0; // Keep the previous class layout.
     mutable std::mutex m_runtime_mutex;
 };
 

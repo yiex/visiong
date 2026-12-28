@@ -1,3 +1,4 @@
+// VisionG maintains the documentation in this copy of the OpenCV header.
 // This file is part of OpenCV project.
 // It is subject to the license terms in the LICENSE file found in the top-level directory
 // of this distribution and at http://opencv.org/license.html.
@@ -63,7 +64,6 @@ CV_EXPORTS bool createDirectory(const cv::String& path);
 CV_EXPORTS bool createDirectories(const cv::String& path);
 
 #if defined(__OPENCV_BUILD) || defined(BUILD_PLUGIN)
-// TODO
 //CV_EXPORTS cv::String getTempDirectory();
 
 /**

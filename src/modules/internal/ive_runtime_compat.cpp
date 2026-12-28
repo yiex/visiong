@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "modules/internal/ive_runtime_compat.h"
-#include "modules/internal/ive_digest.h"
+#include "common/internal/runtime_digest.h"
 
 #include <cstddef>
 #include <cstring>

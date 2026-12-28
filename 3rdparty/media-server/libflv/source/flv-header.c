@@ -155,7 +155,6 @@ int flv_audio_tag_header_read(struct flv_audio_tag_header_t* audio, const uint8_
 			off = 5;
 		}
 
-		// TODO: multi-track loop
 		
 		if (audio->avpacket == FLV_AUDIO_PACKET_TYPE_MULTICHANNEL_CONFIG)
 		{

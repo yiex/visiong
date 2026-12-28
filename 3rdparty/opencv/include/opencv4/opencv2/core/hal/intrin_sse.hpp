@@ -1,3 +1,4 @@
+// VisionG maintains the documentation in this copy of the OpenCV header.
 /*M///////////////////////////////////////////////////////////////////////////////////////
 //
 //  IMPORTANT: READ BEFORE DOWNLOADING, COPYING, INSTALLING OR USING.
@@ -1091,7 +1092,6 @@ inline v_float64x2 v_abs(const v_float64x2& x)
         _mm_castsi128_pd(_mm_srli_epi64(_mm_set1_epi32(-1), 1))));
 }
 
-// TODO: exp, log, sin, cos
 
 #define OPENCV_HAL_IMPL_SSE_BIN_FUNC(_Tpvec, func, intrin) \
 inline _Tpvec func(const _Tpvec& a, const _Tpvec& b) \
